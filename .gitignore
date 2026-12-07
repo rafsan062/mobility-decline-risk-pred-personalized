@@ -1,0 +1,85 @@
+# macOS / editor / Python
+.DS_Store
+.AppleDouble
+.LSOverride
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.ipynb_checkpoints/
+.vscode/
+.idea/
+*.swp
+*.swo
+.cursor/
+
+# Environments / secrets / credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+**/service_account*.json
+**/token*.json
+
+# Archives / large opaque dumps
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.rar
+
+# Binary report export at repo root (Markdown source is tracked)
+/README.pdf
+
+# ------------------------------------------------------------
+# PPMI clinical data — never commit (even in a private repo)
+# Use anchored paths so "Data/" does not match "Pipeline/data/".
+# ------------------------------------------------------------
+/Data/
+/Reference_Data/
+**/raw_data/
+**/Data_with actual dates/
+**/Medical-Online/
+**/codelist and data dictionary/
+**/CodeBook/
+
+# All data tables / numeric artifacts (keep notebooks + Markdown/TeX docs only)
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.npz
+*.npz.gz
+*.parquet
+*.feather
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.joblib
+**/data/
+**/results/*.csv
+
+# Fitted / serialized model blobs
+*.pt
+*.pth
+*.onnx
+*.cbm
+**/train_fit_stats.json
+**/shap_handoff_manifest.json
+
+# Nested accidental duplicates / OneDrive junk
+/Pipeline_Full_Visit_History/Mobility_Decline_Risk_Prediction_For_PD_Patients-main/
+**/Thumbs.db
+
+# Temporary / scratch
+tmp/
+temp/
+*.tmp
+*.bak
+*.log
+.cache/

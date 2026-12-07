@@ -1,0 +1,84 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{geometry}
+\geometry{margin=0.8in, landscape}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\title{\textbf{Validation of Missing Data Protocols in Parkinson's Disease Trajectory Modeling}}
+\author{Methodology Review}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\section*{Overview}
+In the process of modeling longitudinal mobility decline and fall risk using the Parkinson's Progression Markers Initiative (PPMI) database, we frequently encounter missed assessments. Because machine learning sequence models (such as Gated Recurrent Units) mathematically require a continuous and complete vector of data at every time step, we must rigorously address these missing values.
+
+The purpose of this document is to outline our tier-based data imputation strategy. Our methodology strictly prioritizes realistic disease progression over generic mathematical averages, ensuring the models learn accurate patterns rather than statistical noise or data leakage.
+
+\section*{Feature-by-Feature Imputation Strategy}
+
+The explicit feature-by-feature processing logic is detailed in the table below.
+
+\vspace{1em}
+
+\renewcommand{\arraystretch}{1.6}
+\begin{tabularx}{\textwidth}{|>{\raggedright\arraybackslash}p{0.20\textwidth}|>{\centering\arraybackslash}p{0.12\textwidth}|>{\raggedright\arraybackslash}p{0.25\textwidth}|X|}
+\hline
+\textbf{Feature Category / Specific Features} & \textbf{Missingness} & \textbf{Imputation Strategy} & \textbf{Rationale} \\ \hline
+
+\textbf{Tier 1: High Missingness (Structural Zeros)} \newline
+$\bullet$ Dopaminergic therapy started \newline
+$\bullet$ MDS-UPDRS Part IV & 
+77.8\% \newline 34.6\% & 
+\textbf{Structural Zero ($0.0$)} \newline 
+\textit{+ Explicit Missingness Flag} & 
+Replacing NaNs with 0 (absence) is justified to prevent the model from artificially inflating severity using cohort averages. The explicit missingness flag ensures the model acknowledges that these data points are missing/assumed rather than actively confirmed, allowing the algorithm to mathematically separate a true zero from an imputed zero. \\ \hline
+
+\textbf{Tier 1: Progressive Cognition} \newline
+$\bullet$ MoCA Total Score & 
+17.2\% & 
+\textbf{Historical Carry-Forward} \newline 
+\textit{+ Cohort Median Fallback} \newline
+\textit{+ Explicit Missingness Flag} & 
+Historical carry-forward is justified as it maintains the patient's individual longitudinal trajectory. Assuming a score of 0 for a missed cognitive exam would falsely simulate profound, end-stage dementia. For completely unobserved baseline visits, we use a cohort median fallback. This median fallback does not negatively affect the model because it acts as a neutral numerical anchor, and the explicit missingness flag guarantees the model acknowledges the value was artificially filled rather than measured. \\ \hline
+
+\textbf{PPMI Sentinel Codes} \newline
+$\bullet$ Gait \newline
+$\bullet$ Postural Stability \newline
+$\bullet$ Hoehn \& Yahr Stage & 
+3.0\% \newline
+\textit{(Driven by "101.0" code)} & 
+\textbf{Extract Sentinel $\rightarrow$ Treat as Missing $\rightarrow$ Carry-Forward} & 
+This strategy is justified because a machine learning model would treat the sentinel value 101.0 as a hyper-severe continuous state. By extracting the 101.0 into a distinct flag, the model acknowledges the clinical inability to assess, while the imputed score (via carry-forward or median fallback) provides a safe numerical continuity for the network. \\ \hline
+
+\textbf{Tier 2: Routine Clinical \& Vitals} \newline
+$\bullet$ UPDRS Part III Motor \newline
+$\bullet$ BMI \newline
+$\bullet$ Total Depression Score & 
+7.4\% \newline 7.4\% \newline 0.6\% & 
+\textbf{Historical Carry-Forward} \newline 
+\textit{+ Median/Mode Fallback} & 
+Historical carry-forward with median/mode fallback is justified to maintain longitudinal stability. Missingness flags are explicitly omitted for these features because their overall missingness rate is relatively low. Excluding flags here prevents the curse of dimensionality and avoids overfitting the model with redundant columns. \\ \hline
+
+\textbf{Tier 3: Static Demographics} \newline
+$\bullet$ Biological Sex \newline
+$\bullet$ Race \newline
+$\bullet$ Biological Family History & 
+0.0\% \newline 0.0\% \newline 0.0\% & 
+\textbf{Cohort Mode} & 
+Static, non-time-varying traits that are rarely missing safely default to the most frequent presentation in the study cohort. \\ \hline
+
+\textbf{Target \& Predictive Safety} \newline
+$\bullet$ Falls in next 12 months \newline 
+$\bullet$ Future Visit Metadata & 
+N/A & 
+\textbf{Strictly Excluded from Imputation} & 
+Absolutely no imputation is allowed on prospective outcome targets or future-looking metadata. Imputing a future fall would constitute "data leakage," artificially inflating predictive accuracy and invalidating the entire model for real-world use. \\ \hline
+
+\end{tabularx}
+
+\end{document}

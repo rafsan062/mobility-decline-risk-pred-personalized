@@ -1,0 +1,2622 @@
+### 01_Longitudinal_Feature_Extraction.ipynb ###
+#!/usr/bin/env python
+# coding: utf-8
+
+# 
+# # Longitudinal Feature Extraction (V3 - Prospective Fall-Risk Dataset)
+# 
+# This pipeline rebuilds the dataset with **1 row per patient visit** and a **prospective target**:
+# use information available at the current visit to predict the patient's **fall burden in the next 12 months**.
+# 
+# Key V3 changes:
+# - Keep the visit-level longitudinal structure
+# - Define the label from the **next visit's** `FLNFR12M`
+# - Keep only visit pairs whose next follow-up is in a **9-15 month window**
+# - Remove `able_weighted_score` (the composite is redundant with its source Neuro-QoL items)
+# - Avoid future leakage by using only prior information for therapy status and BMI alignment
+# 
+
+# In[84]:
+
+
+import pandas as pd
+import numpy as np
+import os
+from datetime import datetime
+
+pd.set_option('display.max_columns', None)
+DATA_DIR = 'Data_with actual dates/'
+
+# ### 1. Base Cohort Filtering & Data Loading
+# First, we load the core enrollment file to get our pool of valid Parkinson's Disease subjects.
+
+# In[85]:
+
+
+# Load enrollment file and filter for valid PD Participants
+base_data = pd.read_csv(os.path.join(DATA_DIR, 'pone.0300127.s001.csv'))
+pd_cohort = base_data[base_data['COHORT'] == 1] # 1 = Parkinson's Disease
+valid_status = ['Enrolled', 'Complete', 'Withdraw Deceased']
+valid_patients = pd_cohort[pd_cohort['ENROLL_STATUS'].isin(valid_status)]['PATNO'].unique()
+
+print(f"Found {len(valid_patients)} valid PD patients.")
+
+# In[86]:
+
+
+def load_data(filename):
+    df = pd.read_csv(os.path.join(DATA_DIR, filename), low_memory=False)
+    # Filter right away to save memory and process only valid PD patients
+    df = df[df['PATNO'].isin(valid_patients)].copy()
+    
+    if 'INFODT' in df.columns:
+        df['INFODT_parsed'] = pd.to_datetime(df['INFODT'], format='%m/%Y', errors='coerce')
+    return df
+
+# In[87]:
+
+
+# LOAD TEMPORAL DATA (Visit-Level)
+updrs1       = load_data('Motor___MDS-UPDRS/MDS-UPDRS_Part_I_26Jan2026.csv')
+updrs1_ques  = load_data('Motor___MDS-UPDRS/MDS-UPDRS_Part_I_Patient_Questionnaire_26Jan2026.csv')
+updrs3       = load_data('MDS-UPDRS_Part_III_26Jan2026.csv')
+updrs4       = load_data('MDS-UPDRS_Part_IV__Motor_Complications_22Oct2025.csv')
+moca         = load_data('Montreal_Cognitive_Assessment__MoCA__22Oct2025.csv')
+gds          = load_data('Geriatric_Depression_Scale__Short_Version__22Oct2025.csv')
+neuro_qol    = load_data('Neuro_QoL__Lower_Extremity_Function__Mobility__-_Short_Form_22Oct2025.csv')
+scopa        = load_data('SCOPA-AUT_22Oct2025.csv')
+vitals       = load_data('Vital_Signs_08Oct2025.csv')
+postht       = load_data('Other_Clinical_Features_25Feb2026.csv')
+target_data  = load_data('Determination_of_Freezing_and_Falls_22Oct2025.csv')
+# UPDRS3 is assessed in both ON and OFF medication states at the same visit.
+# This creates 5,151 duplicate PATNO+EVENT_ID keys. We keep the ON-state row
+# (patient's best functional state under treatment), falling back to the first
+# available row when PDSTATE is not recorded.
+updrs3['_state_rank'] = updrs3['PDSTATE'].map({'ON': 0, 'OFF': 1}).fillna(2)
+updrs3 = (
+    updrs3
+    .sort_values(['PATNO', 'EVENT_ID', '_state_rank'])
+    .drop_duplicates(subset=['PATNO', 'EVENT_ID'], keep='first')
+    .drop(columns=['_state_rank'])
+    .reset_index(drop=True)
+)
+assert updrs3.duplicated(['PATNO', 'EVENT_ID']).sum() == 0, "UPDRS3 still has duplicates!"
+print(f"UPDRS3 after ON-state deduplication: {len(updrs3)} rows")
+
+
+# In[88]:
+
+
+# LOAD STATIC DATA (Context-Level)
+demographics   = load_data('Demographics_09Oct2025.csv')
+family_history = load_data('Family_History_09Oct2025.csv')
+dx_history     = load_data('PD_Diagnosis_History_22Oct2025.csv')
+therapy        = load_data('Initiation_of_Dopaminergic_Therapy_22Oct2025.csv')
+
+# UPDRS Part III visits as the primary anchor for time, dropping rows where PATNO or Date is missing.
+
+# In[89]:
+
+
+updrs3.head()
+
+# In[90]:
+
+
+# Use explicit subset to guard against any remaining multi-row keys
+visits = updrs3[['PATNO', 'EVENT_ID', 'INFODT_parsed']].drop_duplicates(subset=['PATNO', 'EVENT_ID'])
+visits.head()
+
+# The UPDRS Part III is the objective motor exam performed by the neurologist. A patient must be physically present in the clinic for the doctor to evaluate their gait, pull their shoulders to check balance, and test their rigidity.
+# 
+# Because the patient is already physically at the hospital for this exam, the clinic almost always conducts the other assessments (like taking their blood pressure for vitals, running the MoCA cognitive test, and handing them the depression/fall surveys) on that exact same day. Thus, the EVENT_ID of the UPDRS III exam serves as the perfect "anchor" for that point in time.
+
+# In[91]:
+
+
+
+visits = visits.dropna(subset=['PATNO', 'INFODT_parsed'])
+visits = visits.sort_values(['PATNO', 'INFODT_parsed'])
+
+# Keep visits where the current fall survey is available.
+# The current FLNFR12M / FRZGT12M values become predictors, and the NEXT visit's
+# FLNFR12M becomes the prospective label.
+visits = visits.merge(target_data[['PATNO', 'EVENT_ID', 'FLNFR12M', 'FRZGT12M']], on=['PATNO', 'EVENT_ID'], how='inner')
+visits = visits.dropna(subset=['FLNFR12M'])
+
+# Compute visit sequences
+visits['VISIT_NUM'] = visits.groupby('PATNO').cumcount() + 1
+visits['TOTAL_VISITS'] = visits.groupby('PATNO')['VISIT_NUM'].transform('max')
+
+# Require at least 2 visits so a future label is even possible
+visits = visits[visits['TOTAL_VISITS'] >= 2].copy()
+
+print(f"Target-eligible visits with >=2 visits: {len(visits)}")
+print(f"Unique longitudinal patients: {visits['PATNO'].nunique()}")
+
+
+# In[92]:
+
+
+visits.head()
+
+# ### 2.5 Temporal Structure Analysis
+# A quick longitudinal sanity check in three steps:
+# 1) patient-level summary table,
+# 2) distribution plots,
+# 3) outlier checks for unusually long visit gaps.
+
+# In[93]:
+
+
+# Build temporal summary tables
+import matplotlib.pyplot as plt
+
+visit_summary = (
+    visits.groupby('PATNO')
+    .agg(
+        n_visits=('EVENT_ID', 'size'),
+        first_visit=('INFODT_parsed', 'min'),
+        last_visit=('INFODT_parsed', 'max')
+    )
+    .reset_index()
+)
+visit_summary['followup_years'] = (visit_summary['last_visit'] - visit_summary['first_visit']).dt.days / 365.25
+
+visit_gaps = visits[['PATNO', 'INFODT_parsed']].sort_values(['PATNO', 'INFODT_parsed']).copy()
+visit_gaps['gap_days'] = visit_gaps.groupby('PATNO')['INFODT_parsed'].diff().dt.days
+visit_gaps['gap_months'] = visit_gaps['gap_days'] / 30.44
+
+print(f"Patients in longitudinal cohort: {visit_summary['PATNO'].nunique()}")
+visit_summary.head()
+
+# In[94]:
+
+
+print('--- Visit Count per Patient ---')
+print(visit_summary['n_visits'].describe(percentiles=[0.25, 0.5, 0.75, 0.9, 0.95]))
+print('\nVisit count frequencies:')
+print(visit_summary['n_visits'].value_counts().sort_index())
+
+print('\n--- Follow-up Duration (years) ---')
+print(visit_summary['followup_years'].describe(percentiles=[0.25, 0.5, 0.75, 0.9, 0.95]))
+
+print('\n--- Inter-Visit Gap (months) ---')
+print(visit_gaps['gap_months'].dropna().describe(percentiles=[0.25, 0.5, 0.75, 0.9, 0.95]))
+
+# In[95]:
+
+
+fig, axes = plt.subplots(1, 3, figsize=(18, 4))
+
+axes[0].hist(visit_summary['n_visits'], bins=range(2, int(visit_summary['n_visits'].max()) + 2), edgecolor='black')
+axes[0].set_title('Visits per Patient')
+axes[0].set_xlabel('Number of visits')
+axes[0].set_ylabel('Patient count')
+
+axes[1].hist(visit_summary['followup_years'].dropna(), bins=25, edgecolor='black')
+axes[1].set_title('Follow-up Duration')
+axes[1].set_xlabel('Years')
+axes[1].set_ylabel('Patient count')
+
+axes[2].hist(visit_gaps['gap_months'].dropna(), bins=25, edgecolor='black')
+axes[2].set_title('Inter-Visit Gap')
+axes[2].set_xlabel('Months')
+axes[2].set_ylabel('Gap count')
+
+plt.tight_layout()
+plt.show()
+
+# Flag unusually long gaps for quick inspection
+long_gap_threshold_months = 24
+long_gap_rows = visit_gaps[visit_gaps['gap_months'] > long_gap_threshold_months].copy()
+print(f"Rows with gap > {long_gap_threshold_months} months: {len(long_gap_rows)}")
+long_gap_rows[['PATNO', 'INFODT_parsed', 'gap_months']].head(20)
+
+# ### 3. Extracting Static Features (Context)
+# These features do not change from visit to visit. We extract them once per patient and will merge them into every visit row later.
+
+# In[96]:
+
+
+# 1) Race & demographics base table
+race_cols = ['RAASIAN','RABLACK','RAHAWOPI','RAINDALS','RANOS','RAWHITE','RAUNKNOWN']
+race_map = {'RAASIAN':'Asian', 'RABLACK':'Black', 'RAHAWOPI':'Pacific', 'RAINDALS':'Native', 'RANOS':'Other', 'RAWHITE':'White', 'RAUNKNOWN':'Unknown'}
+
+def infer_race(row):
+    on_cols = [race_map[c] for c in race_cols if row.get(c) == 1.0]
+    if len(on_cols) == 0:
+        return 'Unknown'
+    if len(on_cols) == 1:
+        return on_cols[0]
+    return 'Multiple'
+
+demographics['RACE_clean'] = demographics.apply(infer_race, axis=1)
+static_df = demographics[['PATNO', 'BIRTHDT', 'SEX', 'RACE_clean']].drop_duplicates('PATNO')
+static_df['BIRTHDT_parsed'] = pd.to_datetime(static_df['BIRTHDT'], format='%m/%Y', errors='coerce')
+print(f"Demographic static rows: {len(static_df)}")
+static_df.head()
+
+
+# In[97]:
+
+
+# 2) Add diagnosis-history static features
+dx_info = dx_history[['PATNO', 'PDDXDT', 'DXTREMOR', 'DXRIGID', 'DXBRADY', 'DOMSIDE', 'DXOTHSX']].drop_duplicates('PATNO')
+dx_info['PDDXDT_parsed'] = pd.to_datetime(dx_info['PDDXDT'], format='%m/%Y', errors='coerce')
+static_df = static_df.merge(dx_info, on='PATNO', how='left')
+print(f"After diagnosis merge: {len(static_df)} rows")
+static_df[['PATNO','PDDXDT','DXTREMOR','DXRIGID','DXBRADY','DOMSIDE','DXOTHSX']].head()
+
+
+# In[98]:
+
+
+# 3) Add family history static feature
+fam_info = family_history.groupby('PATNO')['ANYFAMPD'].max().reset_index()
+static_df = static_df.merge(fam_info, on='PATNO', how='left')
+print(f"After family-history merge: {len(static_df)} rows")
+static_df[['PATNO','ANYFAMPD']].head()
+
+
+# In[99]:
+
+
+
+# 4) Therapy is time-varying, so do NOT collapse it into a patient-level static feature.
+# It will be aligned to each visit later using only prior records.
+print(f"Static context built for {len(static_df)} patients (therapy handled as temporal status).")
+static_df.head()
+
+
+# ### 4. Extracting Temporal Features (Visit-Level)
+# These features change over time. We extract them per visit, applying forward-filling where medically appropriate (like cognition).
+
+# In[100]:
+
+
+# Initialize temporal dataframe from visit spine
+temporal_df = visits.copy()
+print(f"Starting temporal rows: {len(temporal_df)}")
+temporal_df.head()
+
+
+# In[101]:
+
+
+# 1) Merge UPDRS I features
+temporal_df = temporal_df.merge(updrs1[['PATNO', 'EVENT_ID', 'NP1RTOT']], on=['PATNO', 'EVENT_ID'], how='left')
+temporal_df = temporal_df.merge(updrs1_ques[['PATNO', 'EVENT_ID', 'NP1SLPD', 'NP1URIN']], on=['PATNO', 'EVENT_ID'], how='left')
+print('After UPDRS I merge:', temporal_df.shape)
+temporal_df[['PATNO','EVENT_ID','NP1RTOT','NP1SLPD','NP1URIN']].head()
+
+
+# In[102]:
+
+
+# 2) Merge UPDRS III and UPDRS IV features
+# NP3TOT (total UPDRS-III score) is the standard motor severity summary; kept for potential model use
+temporal_df = temporal_df.merge(updrs3[['PATNO', 'EVENT_ID', 'NP3GAIT', 'NP3PSTBL', 'NHY', 'NP3TOT']], on=['PATNO', 'EVENT_ID'], how='left')
+temporal_df = temporal_df.merge(updrs4[['PATNO', 'EVENT_ID', 'NP4TOT']], on=['PATNO', 'EVENT_ID'], how='left')
+print('After UPDRS III/IV merge:', temporal_df.shape)
+temporal_df[['PATNO','EVENT_ID','NP3GAIT','NP3PSTBL','NHY','NP3TOT','NP4TOT']].head()
+
+
+# In[103]:
+
+
+# 3) Merge MoCA and forward-fill by patient
+moca_merge = moca[['PATNO', 'EVENT_ID', 'MCATOT']].copy()
+temporal_df = temporal_df.merge(moca_merge, on=['PATNO', 'EVENT_ID'], how='left')
+temporal_df['MCATOT'] = temporal_df.groupby('PATNO')['MCATOT'].ffill()
+print('After MoCA merge/ffill:', temporal_df.shape)
+temporal_df[['PATNO','EVENT_ID','MCATOT']].head()
+
+
+# In[104]:
+
+
+
+# 4) Merge Neuro-QoL mobility items directly (keep the raw source items, drop the derived composite)
+n_qol_cols = ['PATNO', 'EVENT_ID'] + [c for c in neuro_qol.columns if c.startswith('NQMOB')]
+temporal_df = temporal_df.merge(neuro_qol[n_qol_cols], on=['PATNO', 'EVENT_ID'], how='left')
+print('After Neuro-QoL merge:', temporal_df.shape)
+temporal_df[['PATNO','EVENT_ID','NQMOB37','NQMOB30','NQMOB26']].head()
+
+
+# In[105]:
+
+
+import numpy as np
+
+def gaussian_weight(x, mu=2.5, sigma=1.2):
+    return np.exp(-0.5 * ((x - mu) / sigma) ** 2)
+
+able_cols_raw = ['NQMOB37', 'NQMOB30', 'NQMOB26', 'NQMOB32', 'NQMOB33', 'NQMOB31', 'NQMOB28']
+
+# Calculate the able_weighted_score from the raw items
+temporal_df['able_weighted_score'] = (
+    temporal_df[able_cols_raw]
+    .apply(lambda col: col.apply(lambda x: gaussian_weight(x) if pd.notna(x) else np.nan))
+    .sum(axis=1, min_count=1) # min_count=1 ensures we get NaN if all components are NaN
+)
+print('Calculated able_weighted_score. Head:', temporal_df['able_weighted_score'].head().values)
+
+
+# In[106]:
+
+
+
+# 5) Merge autonomic flags, compute GDS total, and align therapy status without future leakage
+temporal_df = temporal_df.merge(scopa[['PATNO', 'EVENT_ID', 'SCAU14', 'SCAU16']], on=['PATNO', 'EVENT_ID'], how='left')
+temporal_df = temporal_df.merge(postht[['PATNO', 'EVENT_ID', 'FEATPOSHYP']], on=['PATNO', 'EVENT_ID'], how='left')
+
+items_to_flip = ['GDSSATIS', 'GDSGSPIR', 'GDSHAPPY', 'GDSALIVE', 'GDSENRGY']
+gds_calc = gds.copy()
+for item in items_to_flip:
+    if item in gds_calc.columns:
+        gds_calc[item] = np.where(gds_calc[item].isin([0.0, 1.0]), 1.0 - gds_calc[item], gds_calc[item])
+
+gds_item_cols = [c for c in gds.columns if c.startswith('GDS') and c != 'GDSTOT']
+gds_calc['GDS_Total'] = gds_calc[gds_item_cols].sum(axis=1, skipna=True)
+temporal_df = temporal_df.merge(gds_calc[['PATNO', 'EVENT_ID', 'GDS_Total']], on=['PATNO', 'EVENT_ID'], how='left')
+
+# Therapy is an evolving status. Carry only the latest known value forward in time;
+# do not use future rows to infer earlier visits.
+therapy_status = therapy[['PATNO', 'INFODT_parsed', 'DOPTHERST']].dropna(subset=['INFODT_parsed']).copy()
+therapy_status = (
+    therapy_status
+    .groupby(['PATNO', 'INFODT_parsed'], as_index=False)['DOPTHERST']
+    .max()
+    .sort_values(['INFODT_parsed', 'PATNO'])
+    .reset_index(drop=True)
+)
+
+temporal_df = temporal_df.sort_values(['INFODT_parsed', 'PATNO']).reset_index(drop=True)
+temporal_df = pd.merge_asof(
+    temporal_df,
+    therapy_status,
+    on='INFODT_parsed',
+    by='PATNO',
+    direction='backward'
+)
+temporal_df = temporal_df.sort_values(['PATNO', 'INFODT_parsed']).reset_index(drop=True)
+
+print('After autonomic + GDS + therapy merge:', temporal_df.shape)
+temporal_df[['PATNO','EVENT_ID','SCAU14','SCAU16','FEATPOSHYP','GDS_Total','DOPTHERST']].head()
+
+
+# In[107]:
+
+
+
+# 6) Compute BMI and merge the most recent prior measurement (no future values)
+vitals = vitals.dropna(subset=['HTCM', 'WGTKG', 'INFODT_parsed']).copy()
+vitals['BMI'] = vitals['WGTKG'] / ((vitals['HTCM'] / 100)**2)
+bmi_median = vitals.loc[vitals['BMI'] <= 123, 'BMI'].median()
+vitals['BMI'] = vitals['BMI'].apply(lambda x: bmi_median if x > 123 else x)
+
+vitals = vitals[['PATNO', 'INFODT_parsed', 'BMI']].sort_values(['INFODT_parsed', 'PATNO']).reset_index(drop=True)
+temporal_df = temporal_df.sort_values(['INFODT_parsed', 'PATNO']).reset_index(drop=True)
+
+temporal_df = pd.merge_asof(
+    temporal_df,
+    vitals,
+    on='INFODT_parsed',
+    by='PATNO',
+    direction='backward',
+    tolerance=pd.Timedelta('90D')
+)
+
+# Restore patient-time ordering after merge_asof
+temporal_df = temporal_df.sort_values(['PATNO', 'INFODT_parsed']).reset_index(drop=True)
+print(f"Temporal features built: {len(temporal_df)} rows.")
+temporal_df.head()
+
+
+# ### 5. Final Merge and Cleanup
+# The same final logic is kept, but split into smaller cells for clearer outputs and debugging.
+
+# In[108]:
+
+
+# Merge static and temporal tables
+final_df = temporal_df.merge(static_df, on='PATNO', how='left')
+print('After final merge:', final_df.shape)
+final_df.head()
+
+
+# In[109]:
+
+
+# 1) Compute exact age and disease duration per visit
+final_df['Age_at_visit'] = final_df['INFODT_parsed'].dt.year - final_df['BIRTHDT_parsed'].dt.year - ((final_df['INFODT_parsed'].dt.month < final_df['BIRTHDT_parsed'].dt.month).astype(int))
+final_df['Disease_Duration'] = final_df['INFODT_parsed'].dt.year - final_df['PDDXDT_parsed'].dt.year - ((final_df['INFODT_parsed'].dt.month < final_df['PDDXDT_parsed'].dt.month).astype(int))
+final_df[['PATNO','EVENT_ID','Age_at_visit','Disease_Duration']].head()
+
+
+# In[110]:
+
+
+
+# 2) Prospective target construction and row-level QC flags
+final_df = final_df.sort_values(['PATNO', 'INFODT_parsed']).reset_index(drop=True)
+
+# Current-visit survey values stay in X; the next visit's fall burden becomes y.
+final_df['NEXT_VISIT_GAP_DAYS'] = (
+    final_df.groupby('PATNO')['INFODT_parsed'].shift(-1) - final_df['INFODT_parsed']
+).dt.days
+final_df['NEXT_VISIT_GAP_MONTHS'] = final_df['NEXT_VISIT_GAP_DAYS'] / 30.44
+final_df['FLNFR12M_next'] = final_df.groupby('PATNO')['FLNFR12M'].shift(-1)
+final_df['FRZGT12M_next'] = final_df.groupby('PATNO')['FRZGT12M'].shift(-1)
+
+# Collapse the rare severe fall classes for both current-history and future-risk labels.
+for col in ['FLNFR12M', 'FLNFR12M_next']:
+    final_df.loc[final_df[col] > 2, col] = 2.0
+
+clinical_cols = ['NP3GAIT', 'NP3PSTBL', 'NHY', 'NP3TOT', 'NP1RTOT', 'NP4TOT', 'MCATOT', 'GDS_Total', 'able_weighted_score', 'BMI']
+final_df['PCT_MISSING_CLINICAL'] = final_df[clinical_cols].isna().mean(axis=1)
+
+# Keep next-visit labels only when the follow-up is plausibly annual.
+valid_gap_mask = final_df['NEXT_VISIT_GAP_MONTHS'].between(9, 15, inclusive='both')
+final_df['HAS_VALID_NEXT_12M_LABEL'] = valid_gap_mask & final_df['FLNFR12M_next'].notna()
+
+print(f"Rows with a valid next-visit label (9-15 months): {int(final_df['HAS_VALID_NEXT_12M_LABEL'].sum()):,}")
+print(f"Patients contributing at least one prospective row: {final_df.loc[final_df['HAS_VALID_NEXT_12M_LABEL'], 'PATNO'].nunique():,}")
+print("Future target distribution before imputation/QC:")
+print(final_df.loc[final_df['HAS_VALID_NEXT_12M_LABEL'], 'FLNFR12M_next'].value_counts().sort_index().to_string())
+
+
+# In[111]:
+
+
+
+# 2.5) Longitudinal feature engineering: past-to-current deltas only
+# These features use current and prior visits only; no future information is introduced.
+delta_cols = ['NP3TOT', 'NHY', 'NP1RTOT', 'MCATOT', 'GDS_Total']
+
+final_df = final_df.sort_values(['PATNO', 'VISIT_NUM']).copy()
+for col in delta_cols:
+    # 1) Change from the immediately previous visit
+    final_df[f'{col}_delta'] = final_df.groupby('PATNO')[col].diff()
+
+    # 2) Change from the patient's baseline visit
+    first_vals = final_df.groupby('PATNO')[col].transform('first')
+    final_df[f'{col}_baseline_delta'] = final_df[col] - first_vals
+
+# Baseline visits have no prior delta.
+delta_feats = [c for c in final_df.columns if c.endswith('_delta')]
+final_df[delta_feats] = final_df[delta_feats].fillna(0.0)
+
+prospective_mask = final_df['HAS_VALID_NEXT_12M_LABEL'] & (final_df['PCT_MISSING_CLINICAL'] <= 0.5)
+model_df = final_df.loc[prospective_mask].copy()
+
+print(f"Prospective modelling cohort: {len(model_df):,} visits across {model_df['PATNO'].nunique():,} patients.")
+print(model_df[['PATNO', 'VISIT_NUM', 'FLNFR12M', 'FLNFR12M_next', 'NEXT_VISIT_GAP_MONTHS']].head(10))
+
+
+# In[112]:
+
+
+
+# 3) Final column selection, renaming, and export
+rename_dict = {
+    'PATNO': 'PATNO',
+    'EVENT_ID': 'EVENT_ID',
+    'VISIT_NUM': 'VISIT_NUM',
+    'TOTAL_VISITS': 'TOTAL_VISITS',
+    'NEXT_VISIT_GAP_MONTHS': 'Months_to_next_visit',
+    'Age_at_visit': 'Age',
+    'Disease_Duration': 'No_of_years',
+    'FLNFR12M': 'Falls in past 12 months',
+    'FRZGT12M': 'Freezing of gait in past 12 months',
+    'FLNFR12M_next': 'Falls in next 12 months',
+    'SEX': 'SEX',
+    'RACE_clean': 'RACE',
+    'DXTREMOR': 'Resting Tremor present at diagnosis?',
+    'DXRIGID': 'Rigidity present at diagnosis?',
+    'DXBRADY': 'Bradykinesia present at diagnosis?',
+    'DOMSIDE': 'Side predominantly affected at onset',
+    'DXOTHSX': 'Postural instability present at dx?',
+    'ANYFAMPD': 'FamilyHistory',
+    'DOPTHERST': 'Dopaminergic therapy started for participant',
+    'NP1RTOT': 'MDS-UPDRS Part I Score',
+    'NP1SLPD': 'Daytime_Sleepiness',
+    'NP1URIN': 'Urinary_Problems',
+    'NP3TOT': 'UPDRS_III_Total',
+    'NP3GAIT': 'Gait',
+    'NP3PSTBL': 'Postural_Stability',
+    'NHY': 'Hoehn_And_Yahr_Stage',
+    'NP4TOT': 'MDS-UPDRS PartIV score',
+    'MCATOT': 'MoCA Total Score',
+    'GDS_Total': 'Total Depression Score',
+    'SCAU14': 'lightheaded after standing',
+    'SCAU16': 'fainted',
+    'FEATPOSHYP': 'Postural_hypotension',
+    'BMI': 'BMI',
+    'NQMOB37': 'Able to get on and off toilet',
+    'NQMOB30': 'Able to step up and down curbs',
+    'NQMOB26': 'Able to get in and out of a car',
+    'NQMOB32': 'Able to get out of bed into chair',
+    'NQMOB33': 'Able to run errands and shop',
+    'NQMOB31': 'Able to get off floor without help',
+    'NQMOB28': 'Able to go for a walk of at least 15 min',
+    'able_weighted_score': 'able_weighted_score',
+    'NP3TOT_delta': 'UPDRS_III_Delta',
+    'NP3TOT_baseline_delta': 'UPDRS_III_Baseline_Delta',
+    'NHY_delta': 'HY_Delta',
+    'NHY_baseline_delta': 'HY_Baseline_Delta',
+    'NP1RTOT_delta': 'UPDRS_I_Delta',
+    'NP1RTOT_baseline_delta': 'UPDRS_I_Baseline_Delta',
+    'MCATOT_delta': 'MoCA_Delta',
+    'MCATOT_baseline_delta': 'MoCA_Baseline_Delta',
+    'GDS_Total_delta': 'GDS_Delta',
+    'GDS_Total_baseline_delta': 'GDS_Baseline_Delta',
+}
+
+final_out = model_df[list(rename_dict.keys())].copy()
+final_out = final_out.rename(columns=rename_dict)
+final_out.sort_values(by=['PATNO', 'VISIT_NUM'], inplace=True)
+final_out.to_csv('Longitudinal_Final_Data_V3.csv', index=False)
+final_out.head()
+
+
+# In[ ]:
+
+
+
+
+
+### 02_NaN_Analysis.ipynb ###
+#!/usr/bin/env python
+# coding: utf-8
+
+# 
+# # NaN Analysis & Imputation Strategy — Longitudinal_Final_Data_V3.csv
+# 
+# This notebook answers: **which columns have missing values, why, and how should each be filled for prospective modelling?**
+# 
+# Key V3 rule: because the goal is to predict **future falls**, we avoid backward-filling from later visits.
+# The safe sequence is:
+# 1. carry a measurement forward from a **prior** visit (`ffill`) within the same patient
+# 2. use a clinically sensible cohort fallback (median, mode, or structural 0) only for what still remains missing
+# 
+# The analysis is split into three sections:
+# 1. Raw NaN inventory
+# 2. How much forward-only patient history recovers
+# 3. Final recommended strategy per column
+# 
+
+# In[49]:
+
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+
+pd.set_option('display.max_columns', None)
+df = pd.read_csv('Longitudinal_Final_Data_V3.csv')
+df = df.sort_values(['PATNO','VISIT_NUM']).reset_index(drop=True)
+print(f"Rows: {len(df):,}   Columns: {df.shape[1]}")
+print(f"Unique patients: {df['PATNO'].nunique():,}")
+
+
+# ## 0. What Happens If We Just Drop All Rows / Patients With NaN?
+# 
+# Before doing any smart imputation, it is worth knowing the cost of the naive approach — dropping anything incomplete.
+
+# In[50]:
+
+
+
+EXCLUDE = {
+    'PATNO', 'EVENT_ID', 'VISIT_NUM', 'TOTAL_VISITS',
+    'Months_to_next_visit',
+    'Falls in next 12 months'
+}
+feat_cols = [c for c in df.columns if c not in EXCLUDE]
+
+total_rows = len(df)
+total_pats = df['PATNO'].nunique()
+
+# ── Scenario A: drop any ROW that has a NaN in any feature column ──
+rows_with_nan_mask = df[feat_cols].isna().any(axis=1)
+df_rows_kept  = df[~rows_with_nan_mask]
+lost_rows     = rows_with_nan_mask.sum()
+pats_lost_any = df[rows_with_nan_mask]['PATNO'].nunique()
+pats_all_kept = df_rows_kept['PATNO'].nunique()
+
+# ── Scenario B: drop the entire patient if ANY of their visits has a NaN ──
+pats_with_any_nan = df[rows_with_nan_mask]['PATNO'].unique()
+df_pats_kept = df[~df['PATNO'].isin(pats_with_any_nan)]
+
+print("=" * 60)
+print("SCENARIO A — Drop any ROW that contains at least one NaN")
+print("=" * 60)
+print(f"  Rows dropped   : {lost_rows:>5,} / {total_rows:,}  ({lost_rows/total_rows*100:.1f}%)")
+print(f"  Rows kept      : {len(df_rows_kept):>5,} / {total_rows:,}  ({len(df_rows_kept)/total_rows*100:.1f}%)")
+print(f"  Patients losing ≥1 row : {pats_lost_any:>4,} / {total_pats}  ({pats_lost_any/total_pats*100:.1f}%)")
+print(f"  Patients fully clean   : {pats_all_kept:>4,} / {total_pats}  ({pats_all_kept/total_pats*100:.1f}%)")
+
+print()
+print("=" * 60)
+print("SCENARIO B — Drop the whole PATIENT if any visit has a NaN")
+print("=" * 60)
+print(f"  Patients dropped : {len(pats_with_any_nan):>4,} / {total_pats}  ({len(pats_with_any_nan)/total_pats*100:.1f}%)")
+print(f"  Patients kept    : {df_pats_kept['PATNO'].nunique():>4,} / {total_pats}  ({df_pats_kept['PATNO'].nunique()/total_pats*100:.1f}%)")
+print(f"  Rows kept        : {len(df_pats_kept):>5,} / {total_rows:,}  ({len(df_pats_kept)/total_rows*100:.1f}%)")
+
+print()
+print("=> Dropping missing values naively is still too destructive for modelling.")
+print("=> Prospective-safe imputation is essential.")
+
+print()
+print("=" * 60)
+print("PER-COLUMN: patients affected if we required that column to be non-NaN")
+print("=" * 60)
+per_col = []
+for col in feat_cols:
+    n_nan = df[col].isna().sum()
+    if n_nan == 0:
+        continue
+    pats_affected = df[df[col].isna()]['PATNO'].nunique()
+    per_col.append({
+        'Column': col,
+        'NaN rows': n_nan,
+        'Patients affected': pats_affected,
+        '% of patients': round(pats_affected / total_pats * 100, 1)
+    })
+
+per_col_df = pd.DataFrame(per_col).sort_values('Patients affected', ascending=False)
+print(per_col_df.to_string(index=False))
+
+
+# In[51]:
+
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+# Left: rows lost vs kept under both scenarios
+scenarios   = ['Original', 'Drop NaN rows\n(Scenario A)', 'Drop NaN patients\n(Scenario B)']
+row_counts  = [total_rows, len(df_rows_kept), len(df_pats_kept)]
+bar_colors  = ['#90caf9', '#ffb74d', '#ef5350']
+axes[0].bar(scenarios, row_counts, color=bar_colors, edgecolor='white', width=0.5)
+for i, n in enumerate(row_counts):
+    axes[0].text(i, n + 30, f'{n:,}\n({n/total_rows*100:.0f}%)', ha='center', fontsize=9)
+axes[0].set_title('Rows retained under each strategy')
+axes[0].set_ylabel('Row count')
+
+# Right: patients lost vs kept
+pat_counts   = [total_pats, pats_all_kept, df_pats_kept['PATNO'].nunique()]
+axes[1].bar(scenarios, pat_counts, color=bar_colors, edgecolor='white', width=0.5)
+for i, n in enumerate(pat_counts):
+    axes[1].text(i, n + 5, f'{n:,}\n({n/total_pats*100:.0f}%)', ha='center', fontsize=9)
+axes[1].set_title('Patients retained under each strategy')
+axes[1].set_ylabel('Patient count')
+
+plt.suptitle('Cost of Naive NaN Removal  —  Why Imputation Is Necessary', fontsize=12)
+plt.tight_layout()
+plt.show()
+
+# ## 1. NaN Values
+# 
+# Count and percentage of missing values per column, sorted by severity.
+
+# In[52]:
+
+
+nan_counts = df.isna().sum()
+nan_pct    = (nan_counts / len(df) * 100).round(1)
+
+inventory = (
+    pd.DataFrame({'NaN_count': nan_counts, 'NaN_%': nan_pct})
+    .query('NaN_count > 0')
+    .sort_values('NaN_%', ascending=False)
+)
+print(f"Columns with at least one NaN: {len(inventory)} / {df.shape[1]}")
+print()
+print(inventory.to_string())
+
+# In[53]:
+
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+colors = []
+for pct in inventory['NaN_%']:
+    if pct >= 10:
+        colors.append('#d32f2f')   # red  — high
+    elif pct >= 2:
+        colors.append('#f57c00')   # orange — medium
+    else:
+        colors.append('#388e3c')   # green — low
+
+ax.barh(inventory.index, inventory['NaN_%'], color=colors)
+ax.axvline(10, color='#d32f2f', linestyle='--', linewidth=0.8, alpha=0.6, label='>10% (high)')
+ax.axvline(2,  color='#f57c00', linestyle='--', linewidth=0.8, alpha=0.6, label='>2% (medium)')
+ax.set_xlabel('% Missing')
+ax.set_title('Missing Value Rate per Column')
+ax.legend()
+plt.tight_layout()
+plt.show()
+
+total_rows_any_nan = df.isna().any(axis=1).sum()
+print(f"Rows with ANY NaN: {total_rows_any_nan} / {len(df)} ({total_rows_any_nan/len(df)*100:.1f}%)")
+print(f"Rows completely clean: {df.notna().all(axis=1).sum()}")
+
+# ## 2. Why Each Column Has Missing Values
+# 
+# | Column | Root Cause |
+# |---|---|
+# | **MDS-UPDRS PartIV score** | Motor complications (dyskinesia, fluctuations) only appear in advanced disease. Early-stage patients genuinely have no score — this is **structurally missing**, not random. |
+# | **MoCA Total Score** | Cognitive assessment is not administered at every visit — typically done at annual reviews. Missing = not assessed that visit. |
+# | **BMI** | Height/weight not recorded at every clinic visit. Vitals matched by nearest date within 90-day window. |
+# | **UPDRS_III_Total** | Inherits the ON/OFF deduplication — some `NP3TOT` fields are blank in the ON-state row. |
+# | **Gait / Postural_Stability / HY Stage** | UPDRS Part III occasionally has incomplete item scoring at some visits. |
+# | **Neuro-QoL items (7 cols)** | Questionnaire not administered at 35 visits — all 7 items missing together (same assessment). |
+# | **Total Depression Score** | GDS questionnaire not given at every visit. |
+# | **Autonomic flags** (lightheaded, fainted) | SCOPA-AUT not collected at every visit. |
+# | **Static features** (FamilyHistory, DOPTHERST, dx symptoms) | Patient-level data that is genuinely unknown / not recorded in PPMI for that patient. Cannot be imputed from visits. |
+# 
+
+# ## 3. How Much Can Forward-Only Patient History Recover?
+
+# In[54]:
+
+
+
+skip_cols = {
+    'PATNO', 'EVENT_ID', 'VISIT_NUM', 'TOTAL_VISITS',
+    'Months_to_next_visit',
+    'Falls in next 12 months'
+}
+
+nan_cols = [c for c in df.columns if df[c].isna().sum() > 0 and c not in skip_cols]
+
+results = []
+for col in nan_cols:
+    n_total = len(df)
+    n_nan = df[col].isna().sum()
+
+    # Step 1: forward-fill within patient using only prior visits
+    s_ff = df.groupby('PATNO')[col].ffill()
+    n_after_ff = s_ff.isna().sum()
+
+    # Step 2: simple cohort fallback (median for numeric scales, mode for binary/categorical)
+    non_null = s_ff.dropna()
+    if non_null.empty:
+        fill_value = 0
+        fill_strategy = 'constant_0'
+    else:
+        unique_vals = set(non_null.unique())
+        if unique_vals.issubset({0, 1}):
+            fill_value = non_null.mode().iloc[0]
+            fill_strategy = 'mode'
+        else:
+            fill_value = non_null.median()
+            fill_strategy = 'median'
+    s_safe = s_ff.fillna(fill_value)
+    n_after_safe = s_safe.isna().sum()
+
+    results.append({
+        'Column': col,
+        'NaN_raw': n_nan,
+        'NaN_%': round(n_nan / n_total * 100, 1),
+        'After_ffill': n_after_ff,
+        'Recovered_ffill': n_nan - n_after_ff,
+        'After_ffill+fallback': n_after_safe,
+        'Total_recovered': n_nan - n_after_safe,
+        'Still_missing': n_after_safe,
+        'Fallback': fill_strategy,
+    })
+
+recovery_df = pd.DataFrame(results).sort_values('NaN_%', ascending=False)
+print(recovery_df.to_string(index=False))
+
+
+# In[55]:
+
+
+
+fig, ax = plt.subplots(figsize=(11, 6))
+
+cols_plot = recovery_df['Column']
+raw   = recovery_df['NaN_raw'].values
+after = recovery_df['Still_missing'].values
+recovered = raw - after
+
+y = range(len(cols_plot))
+ax.barh(y, raw,       color='#ef9a9a', label='Original NaN')
+ax.barh(y, after,     color='#d32f2f', label='Still missing after safe fill')
+ax.barh(y, recovered, color='#81c784', left=0, alpha=0.0)
+green_patch = mpatches.Patch(color='#81c784', label='Recovered by forward-fill / fallback')
+red_patch   = mpatches.Patch(color='#d32f2f', label='Still missing after safe fill')
+gray_patch  = mpatches.Patch(color='#ef9a9a', alpha=0.6, label='Original NaN')
+
+ax.set_yticks(y)
+ax.set_yticklabels(cols_plot, fontsize=9)
+ax.set_xlabel('Row count')
+ax.set_title('NaN Recovery via Forward-Fill + Cohort Fallback (prospective-safe)')
+ax.legend(handles=[gray_patch, green_patch, red_patch], loc='lower right')
+plt.tight_layout()
+plt.show()
+
+total_nan_before = recovery_df['NaN_raw'].sum()
+total_nan_after  = recovery_df['Still_missing'].sum()
+print(f"Total NaN before: {total_nan_before}")
+print(f"Total NaN after safe fill: {total_nan_after}")
+print(f"Recovered prospectively: {total_nan_before - total_nan_after} ({(total_nan_before - total_nan_after)/total_nan_before*100:.1f}%)")
+
+
+# ## 4. Per-Column Deep Dive
+# 
+# For the high-missingness columns, understand the pattern more.
+
+# In[56]:
+
+
+# MDS-UPDRS PartIV: how many patients NEVER have a score?
+col = 'MDS-UPDRS PartIV score'
+never_has_score = df.groupby('PATNO')[col].apply(lambda x: x.isna().all())
+print(f"MDS-UPDRS PartIV: {never_has_score.sum()} patients ({never_has_score.mean()*100:.1f}%) have NO score across ALL their visits")
+print(f"  -> These are likely early-stage patients without motor complications")
+print(f"  -> ffill/bfill cannot recover these; will need median imputation")
+
+visits_with_score = df.groupby('PATNO')[col].apply(lambda x: x.notna().sum())
+print(f"\nDistribution of visits WITH a PartIV score per patient:")
+print(visits_with_score.value_counts().sort_index().to_string())
+
+# In[57]:
+
+
+
+# MoCA: why can forward-fill help, but backward-fill is not allowed here?
+col = 'MoCA Total Score'
+first_visit_nan = df.groupby('PATNO').apply(lambda g: g.sort_values('VISIT_NUM').iloc[0][col]).isna()
+print(f"MoCA: {first_visit_nan.sum()} patients have NaN at their FIRST eligible visit")
+print("  -> Forward-fill helps only after the first observed MoCA value.")
+print("  -> We deliberately avoid backward-fill because that would copy a future score into an earlier visit.")
+print()
+
+moca_freq = df[df[col].notna()].groupby('PATNO')[col].count()
+print("Number of MoCA assessments per patient (among those with at least one):")
+print(moca_freq.describe(percentiles=[0.25,0.5,0.75]).to_string())
+
+
+# In[58]:
+
+
+
+# BMI: show gap between measurements
+col = 'BMI'
+bmi_nan_patients = df[df[col].isna()]['PATNO'].nunique()
+print(f"BMI: {bmi_nan_patients} patients have at least one NaN BMI visit")
+print()
+
+sample_pat = df[df[col].isna()]['PATNO'].value_counts().index[0]
+pat_bmi = df[df['PATNO']==sample_pat][['VISIT_NUM','BMI']].set_index('VISIT_NUM')
+print(f"Sample patient {sample_pat} BMI by visit:")
+print(pat_bmi.T.to_string())
+print()
+print("-> Forward-fill carries the most recent prior BMI forward.")
+print("-> Residual first-visit NaN fall back to the cohort median later.")
+
+
+# ## 5. Strategy
+# 
+# Based on the analysis above, here is the strategy for each column:
+# 
+# | Column | Strategy | Rationale |
+# |---|---|---|
+# | **MoCA Total Score** | ffill → bfill within patient | Slow-changing cognitive measure; prior/next assessment is a good proxy |
+# | **Gait, Postural_Stability, HY_Stage** | ffill → bfill within patient | Motor scores change slowly; adjacent visit is clinically informative |
+# | **UPDRS_III_Total** | ffill → bfill → median | Mostly recoverable; residual ~24 rows get population median |
+# | **Total Depression Score** | ffill → bfill within patient | Depression is relatively stable over months |
+# | **Neuro-QoL items (7 cols)** | ffill → bfill within patient | All 7 missing together (same questionnaire); adjacent visit values are valid |
+# | **Autonomic flags** (lightheaded, fainted) | ffill → bfill within patient | Slow-changing autonomic symptoms |
+# | **BMI** | ffill → bfill → median | Weight changes slowly; ~63 residual rows get population median |
+# | **MDS-UPDRS PartIV score** | ffill → bfill → **0** | PartIV = motor complications; NaN for early-stage patients means complications absent. 0 is clinically correct (no complications), NOT "unknown" |
+# | **MDS-UPDRS Part I Score** | ffill → bfill within patient | Fully recoverable |
+# | **Daytime_Sleepiness, Urinary_Problems** | ffill → bfill within patient | Fully recoverable |
+# | **Postural_hypotension** | ffill → bfill within patient | Fully recoverable |
+# | **FamilyHistory** | Mode (0 — no family history) | Static per patient; no visit history to draw from; majority class is 0 |
+# | **Dopaminergic therapy** | Mode (1 — therapy started) | Binary; most PD patients start therapy; no visit history |
+# | **Postural instability at dx?** | Mode | Diagnosis-time feature; 4 rows only |
+# 
+
+# In[59]:
+
+
+
+# ── APPLY THE PROSPECTIVE-SAFE STRATEGY ──
+
+df_imputed = df.copy()
+df_imputed = df_imputed.sort_values(['PATNO', 'VISIT_NUM']).reset_index(drop=True)
+
+# GROUP 1: forward-fill within patient for time-varying clinical features
+ffill_cols = [
+    'MoCA Total Score',
+    'Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage',
+    'UPDRS_III_Total',
+    'Total Depression Score',
+    'lightheaded after standing', 'fainted', 'Postural_hypotension',
+    'Able to get on and off toilet', 'Able to step up and down curbs',
+    'Able to get in and out of a car', 'Able to get out of bed into chair',
+    'Able to run errands and shop', 'Able to get off floor without help',
+    'Able to go for a walk of at least 15 min',
+    'MDS-UPDRS Part I Score', 'Daytime_Sleepiness', 'Urinary_Problems',
+    'BMI',
+]
+
+for col in ffill_cols:
+    df_imputed[col] = df_imputed.groupby('PATNO')[col].transform(lambda s: s.ffill())
+
+print('After forward-fill only:')
+print(df_imputed[ffill_cols].isna().sum()[lambda s: s > 0].to_string())
+
+
+# In[60]:
+
+
+
+# GROUP 2: structurally sparse columns with explicit fallback rules
+# Part IV: no prior score often means no motor complications yet -> fill residual NaN with 0.
+col = 'MDS-UPDRS PartIV score'
+df_imputed[col] = df_imputed.groupby('PATNO')[col].transform(lambda s: s.ffill())
+n_still_missing = df_imputed[col].isna().sum()
+print(f"PartIV still missing after forward-fill: {n_still_missing}")
+print("  -> Residual missingness is treated as structural absence (0).")
+df_imputed[col] = df_imputed[col].fillna(0)
+print(f"PartIV NaN remaining: {df_imputed[col].isna().sum()}")
+
+# Dopaminergic therapy: carry prior status forward; if never observed yet, default to 0.
+col = 'Dopaminergic therapy started for participant'
+df_imputed[col] = df_imputed.groupby('PATNO')[col].transform(lambda s: s.ffill())
+n_still_missing = df_imputed[col].isna().sum()
+print(f"\nTherapy still missing after forward-fill: {n_still_missing}")
+print("  -> Residual missingness means no prior therapy form was seen; fill with 0 conservatively.")
+df_imputed[col] = df_imputed[col].fillna(0)
+print(f"Therapy NaN remaining: {df_imputed[col].isna().sum()}")
+
+
+# In[61]:
+
+
+# GROUP 3: Residual NaN in continuous columns → population median
+continuous_residual = ['UPDRS_III_Total', 'BMI', 'MoCA Total Score']
+for col in continuous_residual:
+    n_left = df_imputed[col].isna().sum()
+    if n_left > 0:
+        med = df_imputed[col].median()
+        df_imputed[col] = df_imputed[col].fillna(med)
+        print(f"{col}: filled {n_left} remaining NaN with median ({med:.2f})")
+
+# In[62]:
+
+
+# GROUP 4: Static features with no visit history → mode
+static_mode_cols = {
+    'FamilyHistory': 0,                                  # majority = no family history
+    'Dopaminergic therapy started for participant': 1,    # majority = therapy started
+    'Postural instability present at dx?': 0,             # majority = not present
+}
+for col, fallback in static_mode_cols.items():
+    mode_val = df_imputed[col].mode()
+    fill_val = mode_val.iloc[0] if len(mode_val) > 0 else fallback
+    n_left = df_imputed[col].isna().sum()
+    if n_left > 0:
+        df_imputed[col] = df_imputed[col].fillna(fill_val)
+        print(f"{col}: filled {n_left} NaN with mode ({fill_val})")
+
+# In[63]:
+
+
+# ── FINAL CHECK ──
+remaining_nan = df_imputed.isna().sum()
+remaining_nan = remaining_nan[remaining_nan > 0]
+
+if len(remaining_nan) == 0:
+    print("✓ No NaN values remain in any column.")
+else:
+    print("Columns still with NaN:")
+    print(remaining_nan.to_string())
+
+print(f"\nOriginal shape : {df.shape}")
+print(f"Imputed shape  : {df_imputed.shape}")
+print(f"\nNaN before imputation : {df.isna().sum().sum()}")
+print(f"NaN after  imputation : {df_imputed.isna().sum().sum()}")
+
+# ## 6. Save Imputed Dataset
+
+# In[64]:
+
+
+
+# Residual cohort fallback for anything still missing after forward-fill
+exclude_cols = {'PATNO', 'EVENT_ID', 'VISIT_NUM', 'TOTAL_VISITS', 'Months_to_next_visit', 'Falls in next 12 months'}
+residual_cols = [c for c in df_imputed.columns if df_imputed[c].isna().sum() > 0 and c not in exclude_cols]
+
+for col in residual_cols:
+    non_null = df_imputed[col].dropna()
+    unique_vals = set(non_null.unique())
+    if unique_vals.issubset({0, 1}):
+        fill_value = non_null.mode().iloc[0]
+        strategy = 'mode'
+    else:
+        fill_value = non_null.median()
+        strategy = 'median'
+    df_imputed[col] = df_imputed[col].fillna(fill_value)
+    print(f"{col}: residual NaN -> filled with {strategy} ({fill_value})")
+
+output_path = 'Longitudinal_Final_Data_V3_imputed.csv'
+df_imputed.to_csv(output_path, index=False)
+print(f"\nSaved to: {output_path}")
+print(f"Shape: {df_imputed.shape}")
+print(f"NaN count: {df_imputed.isna().sum().sum()}")
+df_imputed.head()
+
+
+
+### 03_EDA.ipynb ###
+#!/usr/bin/env python
+# coding: utf-8
+
+# 
+# # Exploratory Data Analysis — Longitudinal_Final_Data_V3_imputed.csv
+# 
+# Covers:
+# 1. Dataset overview & **future** target class balance
+# 2. Continuous variable distributions + outlier flags
+# 3. Ordinal/categorical variable distributions
+# 4. Correlation heatmap
+# 5. Feature vs **next-12-month fall risk**
+# 6. Longitudinal trends over visit number
+# 7. Outlier summary & recommended actions
+# 
+
+# In[46]:
+
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import seaborn as sns
+from scipy import stats
+
+pd.set_option('display.max_columns', None)
+sns.set_theme(style='whitegrid', palette='muted', font_scale=0.95)
+
+df = pd.read_csv('Longitudinal_Final_Data_V3_imputed.csv')
+df = df.sort_values(['PATNO','VISIT_NUM']).reset_index(drop=True)
+
+TARGET_ORD = 'Falls in next 12 months'
+CURRENT_FALL = 'Falls in past 12 months'
+CURRENT_FREEZING = 'Freezing of gait in past 12 months'
+
+print(f"Rows: {len(df):,}   Columns: {df.shape[1]}")
+print(f"Unique patients: {df['PATNO'].nunique():,}")
+df.describe(percentiles=[.05,.25,.5,.75,.95]).T
+
+
+# ## 1. Target Variable — Class Balance
+
+# In[47]:
+
+
+
+fig, ax = plt.subplots(figsize=(7, 4))
+
+ord_counts = df[TARGET_ORD].value_counts().sort_index()
+ax.bar([f'{int(v)} fall{"s" if v!=1 else ""}' for v in ord_counts.index],
+       ord_counts.values, color=['#42a5f5','#ffa726','#ef5350'], edgecolor='white')
+for i, n in enumerate(ord_counts.values):
+    ax.text(i, n + 15, f'{n}\n({n/len(df)*100:.1f}%)', ha='center', fontsize=10)
+ax.set_title('Prospective 3-Class Target: Falls in Next 12 Months')
+ax.set_ylabel('Visit count')
+ax.set_xlabel('Class')
+
+plt.tight_layout()
+plt.show()
+
+n0, n1, n2 = (df[TARGET_ORD]==0).sum(), (df[TARGET_ORD]==1).sum(), (df[TARGET_ORD]==2).sum()
+print(f"Class distribution:  0 (no fall)={n0} ({n0/len(df)*100:.1f}%)  "
+      f"1 (1 fall)={n1} ({n1/len(df)*100:.1f}%)  "
+      f"2 (2+ falls)={n2} ({n2/len(df)*100:.1f}%)")
+ratio = n0 / (n1 + n2)
+print(f"Class imbalance ratio (no fall : any fall): {ratio:.2f} : 1")
+
+
+# ## 2. Continuous Variable Distributions
+# 
+# Histograms + box-plots. **Red vertical lines** mark IQR-based outlier fences (1.5×IQR).  
+# Values outside the fence are flagged.
+
+# In[48]:
+
+
+
+CONTINUOUS = ['Age', 'No_of_years', 'BMI', 'MoCA Total Score',
+              'UPDRS_III_Total', 'MDS-UPDRS Part I Score',
+              'MDS-UPDRS PartIV score', 'Total Depression Score',
+              'Months_to_next_visit']
+
+outlier_report = {}
+
+fig, axes = plt.subplots(len(CONTINUOUS), 2, figsize=(14, len(CONTINUOUS)*2.5))
+fig.suptitle('Continuous Feature Distributions', fontsize=14, y=1.01)
+
+for i, col in enumerate(CONTINUOUS):
+    s = df[col].dropna()
+    q1, q3 = s.quantile(0.25), s.quantile(0.75)
+    iqr = q3 - q1
+    lo = q1 - 1.5 * iqr
+    hi = q3 + 1.5 * iqr
+    n_out = ((s < lo) | (s > hi)).sum()
+    outlier_report[col] = {'Q1': q1, 'Q3': q3, 'IQR': iqr,
+                            'Fence_lo': lo, 'Fence_hi': hi,
+                            'N_outliers': n_out, 'Pct': round(n_out/len(s)*100,1),
+                            'Min': s.min(), 'Max': s.max()}
+
+    ax_h = axes[i, 0]
+    ax_h.hist(s, bins=40, color='#90caf9', edgecolor='white')
+    ax_h.axvline(lo, color='red', linestyle='--', linewidth=1.2, label=f'IQR fence ({lo:.1f})')
+    ax_h.axvline(hi, color='red', linestyle='--', linewidth=1.2, label=f'({hi:.1f})')
+    ax_h.set_title(f'{col}  (n_outliers={n_out}, {n_out/len(s)*100:.1f}%)')
+    ax_h.set_ylabel('Count')
+    ax_h.legend(fontsize=7)
+
+    ax_b = axes[i, 1]
+    ax_b.boxplot(s, vert=False, patch_artist=True,
+                 boxprops=dict(facecolor='#bbdefb'),
+                 medianprops=dict(color='navy', linewidth=2))
+    ax_b.set_title(f'{col} — box plot')
+
+plt.tight_layout()
+plt.show()
+
+
+# In[49]:
+
+
+# Print outlier table
+out_df = pd.DataFrame(outlier_report).T[['Min','Q1','Q3','Max','Fence_lo','Fence_hi','N_outliers','Pct']]
+out_df.columns = ['Min','Q1','Q3','Max','Low fence','High fence','N outliers','% outliers']
+print(out_df.round(2).to_string())
+
+# ## 3. Ordinal & Categorical Features
+
+# In[50]:
+
+
+
+# Flag 101 sentinel values immediately
+SENTINEL_COLS = ['Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage']
+print("=== PPMI Sentinel Code 101 (Unable to Assess) ===")
+for col in SENTINEL_COLS:
+    n = (df[col] == 101).sum()
+    pats = df[df[col]==101]['PATNO'].nunique()
+    print(f"  {col}: {n} rows across {pats} patients  ({n/len(df)*100:.2f}%)")
+print()
+print("Action required: replace 101 -> NaN, then re-impute via forward-fill + safe fallback before modelling.")
+
+
+# In[51]:
+
+
+
+ORDINAL = ['Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage',
+           'Daytime_Sleepiness', 'Urinary_Problems',
+           'lightheaded after standing', 'fainted', 'Postural_hypotension',
+           CURRENT_FREEZING, CURRENT_FALL,
+           'MDS-UPDRS PartIV score']
+
+fig, axes = plt.subplots(3, 4, figsize=(18, 10))
+axes = axes.flatten()
+
+for i, col in enumerate(ORDINAL):
+    s = df[col]
+    vals = sorted(s.dropna().unique())
+    counts = [s[s==v].shape[0] for v in vals]
+    colors = ['#ef5350' if v == 101 else '#90caf9' for v in vals]
+    axes[i].bar([str(int(v)) if v != 101 else '101*' for v in vals],
+                counts, color=colors, edgecolor='white')
+    axes[i].set_title(col, fontsize=8)
+    axes[i].set_xlabel('Value')
+    axes[i].set_ylabel('Count')
+    if 101 in vals:
+        axes[i].set_xlabel('Value  (* = sentinel 101)', fontsize=7)
+
+for j in range(len(ORDINAL), len(axes)):
+    axes[j].axis('off')
+
+plt.suptitle('Ordinal Feature Distributions  (red = sentinel 101)', fontsize=12)
+plt.tight_layout()
+plt.show()
+
+
+# In[52]:
+
+
+# Categorical (binary + multi-class)
+BINARY = ['SEX','FamilyHistory','Dopaminergic therapy started for participant',
+          'Resting Tremor present at diagnosis?','Rigidity present at diagnosis?',
+          'Bradykinesia present at diagnosis?','Postural instability present at dx?']
+
+fig, axes = plt.subplots(2, 4, figsize=(16, 6))
+axes = axes.flatten()
+
+for i, col in enumerate(BINARY):
+    vc = df[col].value_counts().sort_index()
+    axes[i].bar([str(int(v)) for v in vc.index], vc.values, color='#80cbc4', edgecolor='white')
+    for j, n in enumerate(vc.values):
+        axes[i].text(j, n + 5, f'{n/len(df)*100:.1f}%', ha='center', fontsize=8)
+    axes[i].set_title(col, fontsize=8)
+
+# RACE
+vc_race = df['RACE'].value_counts()
+axes[7].bar(vc_race.index, vc_race.values, color='#ce93d8', edgecolor='white')
+axes[7].set_title('RACE')
+axes[7].tick_params(axis='x', rotation=30)
+
+plt.suptitle('Binary / Categorical Feature Distributions', fontsize=12)
+plt.tight_layout()
+plt.show()
+
+# ## 5. Correlation Heatmap (numeric features)
+
+# In[53]:
+
+
+
+# Exclude ID/metadata cols, include only numeric model features
+EXCLUDE = {'PATNO','EVENT_ID','VISIT_NUM','TOTAL_VISITS','Months_to_next_visit',TARGET_ORD}
+num_cols = [c for c in df.select_dtypes(include='number').columns if c not in EXCLUDE]
+
+# Remove 101 sentinel before computing correlation
+df_corr = df[num_cols].replace(101, np.nan)
+
+corr = df_corr.corr()
+
+fig, ax = plt.subplots(figsize=(16, 13))
+mask = np.triu(np.ones_like(corr, dtype=bool))
+sns.heatmap(corr, mask=mask, cmap='RdBu_r', center=0,
+            vmin=-1, vmax=1, linewidths=0.3,
+            annot=False, ax=ax, square=True,
+            cbar_kws={'shrink': 0.7})
+ax.set_title('Feature Correlation Matrix (lower triangle)', fontsize=13)
+plt.xticks(rotation=45, ha='right', fontsize=7.5)
+plt.yticks(fontsize=7.5)
+plt.tight_layout()
+plt.show()
+
+corr_long = (
+    corr.where(np.tril(np.ones(corr.shape), k=-1).astype(bool))
+        .stack()
+        .reset_index()
+)
+corr_long.columns = ['Feature_A','Feature_B','Correlation']
+corr_long['abs_corr'] = corr_long['Correlation'].abs()
+top20 = corr_long.sort_values('abs_corr', ascending=False).head(20)
+print('Top 20 correlated pairs:')
+print(top20[['Feature_A','Feature_B','Correlation']].to_string(index=False))
+
+
+# ## 6. Feature vs Future Target
+
+# In[54]:
+
+
+
+# For each feature, show mean by future fall class with error bars
+KEY_FEATURES = ['Age', 'No_of_years', 'BMI', 'MoCA Total Score',
+                'UPDRS_III_Total', 'MDS-UPDRS Part I Score',
+                'MDS-UPDRS PartIV score', 'Total Depression Score',
+                CURRENT_FALL, 'Hoehn_And_Yahr_Stage']
+
+df_plot = df.copy()
+for c in ['Gait','Postural_Stability','Hoehn_And_Yahr_Stage']:
+    df_plot[c] = df_plot[c].replace(101, np.nan)
+
+fig, axes = plt.subplots(2, 5, figsize=(18, 7))
+axes = axes.flatten()
+
+class_labels = ['0 falls', '1 fall', '2+ falls']
+bar_colors   = ['#42a5f5', '#ffa726', '#ef5350']
+
+for i, col in enumerate(KEY_FEATURES):
+    grp = df_plot.groupby(TARGET_ORD)[col]
+    means = grp.mean()
+    sems  = grp.sem()
+    axes[i].bar(class_labels, means.values,
+                yerr=sems.values, capsize=5,
+                color=bar_colors, edgecolor='white')
+    g0 = df_plot[df_plot[TARGET_ORD]==0][col].dropna()
+    g1 = df_plot[df_plot[TARGET_ORD]==1][col].dropna()
+    g2 = df_plot[df_plot[TARGET_ORD]==2][col].dropna()
+    _, p = stats.kruskal(g0, g1, g2)
+    sig = '***' if p < 0.001 else ('**' if p < 0.01 else ('*' if p < 0.05 else 'ns'))
+    axes[i].set_title(f'{col}\n(KW: p={p:.3f} {sig})', fontsize=8)
+    axes[i].set_ylabel('Mean ± SE')
+
+plt.suptitle('Feature Means by Next-12-Month Fall Status', fontsize=12)
+plt.tight_layout()
+plt.show()
+
+
+# In[55]:
+
+
+
+# Ordinal features vs future target — stacked bars
+ORDINAL_VS_TARGET = ['Gait','Postural_Stability','Hoehn_And_Yahr_Stage',
+                     CURRENT_FREEZING, CURRENT_FALL, 'lightheaded after standing']
+short_names = ['Gait','Postural\nStability','HY Stage','Current\nFreezing','Current\nFalls','Lightheaded']
+
+fig, axes = plt.subplots(2, 3, figsize=(18, 8))
+axes = axes.flatten()
+
+for i, col in enumerate(ORDINAL_VS_TARGET):
+    sub = df_plot[df_plot[col] != 101].copy()
+    ct = pd.crosstab(sub[col], sub[TARGET_ORD], normalize='index') * 100
+    ct.columns = [f'{int(c)} fall{"s" if c!=1 else ""}' for c in ct.columns]
+    ct.plot(kind='bar', stacked=True, ax=axes[i],
+            color=['#42a5f5','#ffa726','#ef5350'], edgecolor='white', legend=(i==0))
+    axes[i].set_title(short_names[i], fontsize=9)
+    axes[i].set_xlabel('Score')
+    axes[i].set_ylabel('% of visits' if i==0 else '')
+    axes[i].tick_params(axis='x', rotation=0)
+
+plt.suptitle('Future Fall Distribution (%) by Current Ordinal Feature Score', fontsize=12)
+plt.tight_layout()
+plt.show()
+
+
+# ## 7. Longitudinal Trends Over Visit Number
+
+# In[56]:
+
+
+
+TREND_COLS = ['UPDRS_III_Total', 'MoCA Total Score', 'Hoehn_And_Yahr_Stage',
+              'MDS-UPDRS PartIV score', CURRENT_FALL, 'BMI']
+
+df_trend = df_plot.copy()
+trend_summary = df_trend.groupby('VISIT_NUM')[TREND_COLS].agg(['mean','sem'])
+
+fig, axes = plt.subplots(2, 3, figsize=(16, 8))
+axes = axes.flatten()
+
+for i, col in enumerate(TREND_COLS):
+    means = trend_summary[(col,'mean')]
+    sems  = trend_summary[(col,'sem')]
+    x = means.index
+    axes[i].plot(x, means, marker='o', color='steelblue', linewidth=2)
+    axes[i].fill_between(x, means - sems, means + sems, alpha=0.2, color='steelblue')
+    axes[i].set_title(col, fontsize=9)
+    axes[i].set_xlabel('Visit number')
+    axes[i].set_ylabel('Mean ± SE')
+    n_per_visit = df_trend.groupby('VISIT_NUM').size()
+    for xi, ni in n_per_visit.items():
+        axes[i].annotate(f'n={ni}', (xi, means[xi]), textcoords='offset points',
+                         xytext=(0,-15), fontsize=6, ha='center', color='gray')
+
+plt.suptitle('Longitudinal Trends — Mean value per visit number', fontsize=12)
+plt.tight_layout()
+plt.show()
+
+
+# In[57]:
+
+
+
+# Future fall rate over visit number (% of visits with any fall in the next 12 months)
+fall_rate = df.groupby('VISIT_NUM')[TARGET_ORD].apply(lambda x: (x > 0).mean() * 100)
+n_per = df.groupby('VISIT_NUM').size()
+
+fig, ax1 = plt.subplots(figsize=(9, 4))
+ax2 = ax1.twinx()
+
+ax1.bar(fall_rate.index, fall_rate.values, color='#ef9a9a', alpha=0.7, label='Future fall rate (%)')
+ax2.plot(n_per.index, n_per.values, color='steelblue', marker='o', linewidth=2, label='N patients')
+
+ax1.set_xlabel('Visit number')
+ax1.set_ylabel('Future fall rate (%)', color='#c62828')
+ax2.set_ylabel('Number of visit rows', color='steelblue')
+ax1.set_title('Future Fall Rate and Sample Size per Visit Number')
+ax1.tick_params(axis='y', labelcolor='#c62828')
+ax2.tick_params(axis='y', labelcolor='steelblue')
+
+lines1, labels1 = ax1.get_legend_handles_labels()
+lines2, labels2 = ax2.get_legend_handles_labels()
+ax1.legend(lines1+lines2, labels1+labels2, loc='upper left')
+plt.tight_layout()
+plt.show()
+
+
+# ## 8. Outlier & Data Quality Summary
+
+# In[58]:
+
+
+
+print('=' * 65)
+print('OUTLIER & DATA QUALITY FLAGS')
+print('=' * 65)
+
+# 1. Sentinel 101
+print('\n1. PPMI Sentinel Code 101 (Unable to Assess):')
+for col in ['Gait','Postural_Stability','Hoehn_And_Yahr_Stage']:
+    n = (df[col]==101).sum()
+    pats = df[df[col]==101]['PATNO'].nunique()
+    print(f'   {col}: {n} rows / {pats} patients')
+print('   ACTION: replace 101 -> NaN, then re-run forward-fill + safe fallback imputation.')
+
+# 2. BMI outliers
+bmi = df['BMI']
+q1,q3 = bmi.quantile(.25), bmi.quantile(.75)
+iqr = q3 - q1
+hi_bmi = bmi[bmi > q3 + 3*iqr]
+print(f'\n2. BMI extreme outliers (> Q3 + 3×IQR = {q3+3*iqr:.1f}):')
+print(f'   {len(hi_bmi)} rows, max = {hi_bmi.max():.1f}')
+print('   ACTION: Cap at 50 or use a robust scaler. Likely data entry error.')
+
+# 3. Age range
+print(f'\n3. Age range: {df["Age"].min()} - {df["Age"].max()} years')
+young = df[df['Age'] < 40]
+print(f'   Patients under 40: {young["PATNO"].nunique()} ({len(young)} rows)')
+print('   Note: Early-onset PD is rare but real — inspect if > 0.')
+
+# 4. Disease duration
+print(f'\n4. Disease duration (No_of_years): {df["No_of_years"].min()} - {df["No_of_years"].max()} years')
+neg_dur = df[df['No_of_years'] < 0]
+print(f'   Negative duration rows: {len(neg_dur)} (diagnosis date AFTER visit date)')
+if len(neg_dur) > 0:
+    print('   ACTION: These rows have incorrect diagnosis dates — investigate or drop.')
+
+# 5. Visit-gap sanity check
+print(f'\n5. Months to next visit: {df["Months_to_next_visit"].min():.1f} - {df["Months_to_next_visit"].max():.1f}')
+print('   Design rule: target rows were restricted to a 9-15 month next-visit window.')
+
+# 6. Class balance (prospective 3-class target)
+n0 = (df[TARGET_ORD]==0).sum()
+n1 = (df[TARGET_ORD]==1).sum()
+n2 = (df[TARGET_ORD]==2).sum()
+print(f'\n6. Class distribution (3-class future target):')
+print(f'   Class 0 (no fall):  {n0} visits ({n0/len(df)*100:.1f}%)')
+print(f'   Class 1 (1 fall):   {n1} visits ({n1/len(df)*100:.1f}%)')
+print(f'   Class 2 (2+ falls): {n2} visits ({n2/len(df)*100:.1f}%)')
+ratio = n0 / (n1 + n2)
+print(f'   Imbalance (no fall : any fall): {ratio:.2f}:1')
+if ratio > 2.0:
+    print("   ACTION: Use class_weight='balanced' or resampling in the model.")
+
+print('\n' + '=' * 65)
+
+
+# 
+# ## 9. Apply Fixes: Sentinel 101 → Binary Flag + Prospective-Safe Re-Imputation
+# 
+# Instead of silently replacing `101` with an imputed score, we do both:
+# - Add a `_unable` binary flag column (`1` = patient was unable to be assessed, `0` = normal)
+# - Replace `101` with `NaN` in the original column and re-impute via **forward-fill only**, then a safe cohort fallback
+# 
+# **Why keep the flag?** "Unable to be assessed" is itself a clinically meaningful signal — it likely indicates
+# that the patient was too impaired to perform the task, which is independently predictive of future fall risk.
+# Discarding it would lose real information.
+# 
+
+# In[59]:
+
+
+
+df_clean = df.copy()
+df_clean = df_clean.sort_values(['PATNO', 'VISIT_NUM']).reset_index(drop=True)
+
+SENTINEL_COLS = ['Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage']
+
+# ── Step 1: Add binary flag BEFORE replacing 101 ──
+for col in SENTINEL_COLS:
+    flag_col = col + '_unable'
+    df_clean[flag_col] = (df_clean[col] == 101).astype(int)
+    n_flagged = df_clean[flag_col].sum()
+    pats_flagged = df_clean[df_clean[flag_col]==1]['PATNO'].nunique()
+    print(f"{flag_col}: flagged {n_flagged} rows across {pats_flagged} patients")
+
+# ── Step 2: Replace 101 with NaN in the original score column ──
+print()
+for col in SENTINEL_COLS:
+    before = (df_clean[col] == 101).sum()
+    df_clean[col] = df_clean[col].replace(101, np.nan)
+    print(f"{col}: {before} sentinel values -> NaN")
+
+# ── Step 3: Re-impute via forward-fill only, then median fallback ──
+print()
+for col in SENTINEL_COLS:
+    df_clean[col] = df_clean.groupby('PATNO')[col].transform(lambda s: s.ffill())
+    still_nan = df_clean[col].isna().sum()
+    if still_nan > 0:
+        med = df_clean[col].dropna().median()
+        df_clean[col] = df_clean[col].fillna(med)
+        print(f"{col}: {still_nan} residual NaN after forward-fill -> filled with median ({med:.1f})")
+    else:
+        print(f"{col}: fully recovered via forward-fill")
+
+# ── Verify ──
+print()
+print(f"Any NaN remaining     : {df_clean.isna().any().any()}")
+print(f"Any 101 remaining     : {(df_clean[SENTINEL_COLS]==101).any().any()}")
+print(f"New flag columns added: {[c+'_unable' for c in SENTINEL_COLS]}")
+print(f"\nColumn count: {df.shape[1]} -> {df_clean.shape[1]} (+{df_clean.shape[1]-df.shape[1]} flag columns)")
+
+print()
+print('Flag value counts:')
+for col in SENTINEL_COLS:
+    vc = df_clean[col+'_unable'].value_counts().sort_index()
+    print(f"  {col}_unable: {dict(vc)}  ({vc.get(1,0)/len(df_clean)*100:.1f}% of visits flagged)")
+
+df_clean.to_csv('Longitudinal_Final_Data_V3_clean.csv', index=False)
+print(f"\nSaved: Longitudinal_Final_Data_V3_clean.csv  {df_clean.shape}")
+
+
+# In[ ]:
+
+
+
+
+
+### 04_Baseline_Model.ipynb ###
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import StratifiedGroupKFold, RandomizedSearchCV
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.ensemble import RandomForestClassifier, ExtraTreesClassifier
+from sklearn.metrics import (
+    f1_score, classification_report, confusion_matrix, 
+    ConfusionMatrixDisplay, roc_auc_score, make_scorer
+)
+
+sns.set_theme(style='whitegrid', palette='muted', font_scale=0.95)
+pd.set_option('display.max_columns', None)
+
+DATA_PATH = 'Longitudinal_Final_Data_V3_clean.csv'
+TARGET = 'Falls in next 12 months'
+
+df = pd.read_csv(DATA_PATH).sort_values(['PATNO', 'VISIT_NUM']).reset_index(drop=True)
+
+feature_cols = [
+    'No_of_years', 'Age', 'Postural instability present at dx?',
+    'Rigidity present at diagnosis?', 'Dopaminergic therapy started for participant',
+    'MoCA Total Score', 'Freezing of gait in past 12 months',
+    'lightheaded after standing', 'fainted', 'Total Depression Score',
+    'able_weighted_score', 'MDS-UPDRS PartIV score', 'MDS-UPDRS Part I Score',
+    'BMI', 'Daytime_Sleepiness', 'Urinary_Problems',
+    'Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage', 'Postural_hypotension'
+]
+
+X = df[feature_cols]
+y = df[TARGET].astype(int)
+groups = df['PATNO']
+
+print(f'Rows: {len(df):,} | Patients: {df["PATNO"].nunique():,}')
+
+sgkf_10 = StratifiedGroupKFold(n_splits=10, shuffle=True, random_state=42)
+
+param_dist = {
+    'clf__max_depth': [6, 8, 10, None],
+    'clf__min_samples_leaf': [5, 10, 20],
+    'clf__n_estimators': [300, 500],
+    'clf__class_weight': ['balanced_subsample', {0: 1, 1: 3, 2: 10}]
+}
+
+pipeline = Pipeline([
+    ('pre', ColumnTransformer([('num', Pipeline([('imp', SimpleImputer(strategy='median')), ('scl', StandardScaler())]), feature_cols)])),
+    ('clf', ExtraTreesClassifier(random_state=42))
+])
+
+search = RandomizedSearchCV(
+    pipeline, param_distributions=param_dist, n_iter=15,
+    cv=sgkf_10, scoring='f1_macro', n_jobs=-1, random_state=42, verbose=1
+)
+
+search.fit(X, y, groups=groups)
+
+print(f"\nBest Search Macro F1: {search.best_score_:.4f}")
+print("Best Params:", search.best_params_)
+
+best_model = search.best_estimator_
+all_y_true, all_y_pred, all_y_score = [], [], []
+
+for train_idx, test_idx in sgkf_10.split(X, y, groups):
+    best_model.fit(X.iloc[train_idx], y.iloc[train_idx])
+    all_y_true.extend(y.iloc[test_idx])
+    all_y_pred.extend(best_model.predict(X.iloc[test_idx]))
+    all_y_score.extend(best_model.predict_proba(X.iloc[test_idx]))
+
+print("\n=== FINAL OPTIMIZED BASELINE REPORT (Aggregated 10-Fold CV) ===")
+print(classification_report(all_y_true, all_y_pred, target_names=['No Fall','Single','Recurrent']))
+
+macro_f1 = f1_score(all_y_true, all_y_pred, average='macro')
+roc_auc = roc_auc_score(all_y_true, np.array(all_y_score), multi_class='ovr', average='macro')
+print(f"Aggregated Macro F1: {macro_f1:.4f}")
+print(f"Aggregated ROC-AUC: {roc_auc:.4f}")
+
+fig, ax = plt.subplots(figsize=(7, 6))
+ConfusionMatrixDisplay.from_predictions(all_y_true, all_y_pred, display_labels=['0','1','2+'], cmap='Greens', normalize='true', ax=ax)
+ax.set_title('Final Optimized Baseline: Normalized CM')
+plt.show()
+
+
+### Model_Development.ipynb ###
+#!/usr/bin/env python
+# coding: utf-8
+
+# In[1]:
+
+
+import pandas as pd
+pd.set_option('display.max_columns', None)
+pd.set_option('display.max_rows', None)
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeClassifier, plot_tree, DecisionTreeRegressor
+
+
+# In[2]:
+
+
+data = pd.read_csv('Data_with actual dates/pone.0300127.s001.csv')
+demographic_data = pd.read_csv('Data_with actual dates/Demographics_09Oct2025.csv')
+family_history = pd.read_csv('Data_with actual dates/Family_History_09Oct2025.csv')
+
+# In[3]:
+
+
+data.head()
+
+# In[4]:
+
+
+df1=data[data['COHORT']==1]
+
+# In[5]:
+
+
+df2=df1[(df1['ENROLL_STATUS']=='Enrolled') | (df1['ENROLL_STATUS']=='Complete') | (df1['ENROLL_STATUS']=='Withdraw Deceased')]
+
+# In[6]:
+
+
+patient_data = df2[['PATNO','COHORT_DEFINITION','ENROLL_STATUS']]
+
+
+# In[7]:
+
+
+demographic_data.head()
+
+# In[8]:
+
+
+import pandas as pd
+import numpy as np
+
+
+merged = patient_data.merge(demographic_data, on='PATNO', how='left')
+
+race_cols = ['RAASIAN','RABLACK','RAHAWOPI','RAINDALS','RANOS','RAWHITE','RAUNKNOWN']
+race_map = {
+    'RAASIAN':   'Asian',
+    'RABLACK':   'Black or African American',
+    'RAHAWOPI':  'Native Hawaiian or Other Pacific Islander',
+    'RAINDALS':  'American Indian or Alaska Native',
+    'RANOS':     'Not Otherwise Specified',
+    'RAWHITE':   'White',
+    'RAUNKNOWN': 'Unknown'
+}
+
+def infer_race(row):
+    flags = {col: (1 if pd.notna(row.get(col)) and float(row[col]) == 1.0 else 0) for col in race_cols}
+    on_cols = [race_map[c] for c, v in flags.items() if v == 1]
+    if len(on_cols) == 0:
+        return 'Unknown'
+    if len(on_cols) == 1:
+        return on_cols[0]
+    return 'Multiple'
+
+merged['RACE'] = merged.apply(infer_race, axis=1)
+
+Demo_df = merged[['PATNO', 'BIRTHDT', 'RACE', 'SEX']].reset_index(drop=True)
+Demo_df.head()
+
+
+# In[9]:
+
+
+
+anyfam_bin = (
+    family_history['ANYFAMPD']
+      .fillna(0)
+      .gt(0)
+      .astype(int)
+)
+
+anyfam_by_pat = (
+    family_history.assign(ANYFAMPD_bin=anyfam_bin)
+      .groupby('PATNO',as_index=False)['ANYFAMPD_bin']
+      .max()
+      .rename(columns={'ANYFAMPD_bin':'FamilyHistory'})
+)
+
+anyfam_by_pat.head(10)
+data1 = Demo_df.merge(anyfam_by_pat, on='PATNO', how='left')
+data1.head()
+
+# In[10]:
+
+
+pd_diagnosis_history = pd.read_csv('Data_with actual dates/PD_Diagnosis_History_22Oct2025.csv')
+
+# In[11]:
+
+
+diagnosis=pd_diagnosis_history[['PATNO','PDDXDT','DXTREMOR','DXRIGID','DXBRADY','DXOTHSX','DOMSIDE']]
+diagnosis.head()
+
+# In[12]:
+
+
+data2=data1.merge(diagnosis, on ='PATNO', how = 'left')
+data2.shape
+
+# In[13]:
+
+
+dopamine_theraphy_data = pd.read_csv('Data_with actual dates/Initiation_of_Dopaminergic_Therapy_22Oct2025.csv')
+dopamine_flag = (
+    dopamine_theraphy_data.groupby('PATNO', as_index=False)['DOPTHERST']
+    .max()
+)
+data3= data2.merge(dopamine_flag, on ='PATNO',how ='left')
+data3.shape
+
+# In[14]:
+
+
+montreal_cognitive_Ass = pd.read_csv('Data_with actual dates/Montreal_Cognitive_Assessment__MoCA__22Oct2025.csv')
+montreal_cognitive_Ass['INFODT_parsed'] = pd.to_datetime(montreal_cognitive_Ass['INFODT'], format='%m/%Y', errors='coerce')
+# mcascore = (
+#     montreal_cognitive_Ass.sort_values(['PATNO', 'INFODT_parsed'])
+#     .groupby('PATNO', as_index=False)
+#     .tail(1)
+# )
+
+tmp = (
+    montreal_cognitive_Ass
+      .sort_values(['PATNO', 'INFODT_parsed'], ascending=[True, True])
+      .assign(MCATOT_latest=lambda d: d.groupby('PATNO')['MCATOT'].ffill())
+)
+
+mcascore = (
+    tmp.groupby('PATNO', as_index=False)
+       .tail(1)[['PATNO', 'MCATOT_latest']]
+       .rename(columns={'MCATOT_latest': 'MCATOT'})
+)
+
+data4 = data3.merge(mcascore, on='PATNO', how='left')
+data4 = data3.merge(mcascore[['PATNO','MCATOT']], on ='PATNO', how='left')
+data4.head()
+
+
+# In[15]:
+
+
+freezing_fall = pd.read_csv('Data_with actual dates/Determination_of_Freezing_and_Falls_22Oct2025.csv')
+freezing_fall['INFODT_parsed'] = pd.to_datetime(freezing_fall['INFODT'], format='%m/%Y', errors='coerce')
+
+# latest_rows = (
+#     freezing_fall
+#     .sort_values(['PATNO', 'INFODT_parsed'])
+#     .groupby('PATNO', as_index=False)
+#     .tail(1)
+# )
+# latest_frz = latest_rows[['PATNO', 'FRZGT12M','FLNFR12M']].reset_index(drop=True)
+# other_cols = [
+#     'INJFRHIP','INJFRUE','INJFRSKL','INJFROTH',
+#     'HINJNOLC','HINJLOC2','INJSTCH','INJOTH',
+#     'FLLDRVIS','FLLERVIS','FLLHOSP','FLLSURG','FLLINST'
+# ]
+
+# agg_other = (
+#     freezing_fall
+#     .fillna(0)
+#     .groupby('PATNO', as_index=False)[other_cols]
+#     .max()
+# )
+
+# freeze_combined = latest_frz.merge(agg_other, on='PATNO', how='outer')
+# data5 = data4.merge(freeze_combined, on='PATNO', how='left')
+# print(data5.shape)
+
+
+
+# In[16]:
+
+
+import pandas as pd
+
+try:
+    df = freezing_fall.copy()
+except NameError:
+    _ff_path = 'Data_with actual dates/Determination_of_Freezing_and_Falls_22Oct2025.csv'
+    freezing_fall = pd.read_csv(_ff_path)
+    freezing_fall['INFODT_parsed'] = pd.to_datetime(
+        freezing_fall['INFODT'], format='%m/%Y', errors='coerce'
+    )
+    df = freezing_fall.copy()
+
+if 'data4' not in globals():
+    raise RuntimeError(
+        'data4 is not defined — run upstream cells through the MoCA merge (builds data4) before this cell.'
+    )
+
+def pick_row_for_patient(patient_df):
+    # sort once so "latest" is easy
+    patient_df = patient_df.sort_values('INFODT_parsed')
+
+    # 1. Most recent date for this patient
+    latest_date = patient_df['INFODT_parsed'].max()
+    latest_year = latest_date.year
+
+    # 2. Which years does this patient have data for?
+    years_present = set(patient_df['INFODT_parsed'].dt.year.dropna())
+
+    # 3. Check continuous 3-year coverage: Y, Y-1, Y-2
+    required_years = {latest_year, latest_year - 1, latest_year - 2}
+    has_continuous_3yr = required_years.issubset(years_present)
+
+    if has_continuous_3yr:
+        # Keep only rows from those 3 required years
+        recent_window = patient_df[
+            patient_df['INFODT_parsed'].dt.year.isin(required_years)
+        ]
+
+        # Pick row with highest FRZGT12M, break ties by most recent date
+        best_row = (
+            recent_window
+            .sort_values(
+                by=['FLNFR12M', 'INFODT_parsed'],
+                ascending=[False, False]
+            )
+            .iloc[0]
+        )
+    else:
+        # Fall back to just the single latest row overall
+        best_row = (
+            patient_df
+            .sort_values('INFODT_parsed', ascending=False)
+            .iloc[0]
+        )
+
+    return best_row
+
+# Apply per patient (avoid groupby.apply: pandas 2.2+ may drop PATNO from chunks → KeyError)
+best_rows = pd.DataFrame(
+    [pick_row_for_patient(g) for _, g in df.fillna(0).groupby('PATNO')]
+).reset_index(drop=True)
+best_rows=best_rows[['PATNO', 'FRZGT12M','FLNFR12M',
+    'INJFRHIP','INJFRUE','INJFRSKL','INJFROTH',
+    'HINJNOLC','HINJLOC2','INJSTCH','INJOTH',
+    'FLLDRVIS','FLLERVIS','FLLHOSP','FLLSURG','FLLINST','INFODT_parsed']]
+data5 = data4.merge(best_rows, on ='PATNO', how='left')
+data5.head()
+
+
+# In[17]:
+
+
+scopa = pd.read_csv('Data_with actual dates/SCOPA-AUT_22Oct2025.csv')
+scopa['INFODT_parsed'] = pd.to_datetime(scopa['INFODT'], format='%m/%Y', errors='coerce')
+
+scopa_aut = (
+    scopa.sort_values(['PATNO', 'INFODT_parsed'])
+      .groupby('PATNO', as_index=False)
+      .tail(1)
+)
+scopa_latest=scopa_aut[['PATNO','SCAU14','SCAU16']].reset_index(drop=True)
+data6=data5.merge(scopa_latest, on='PATNO', how='left')
+data6.head()
+
+# In[18]:
+
+
+neuro_QoL=pd.read_csv('Data_with actual dates/Neuro_QoL__Lower_Extremity_Function__Mobility__-_Short_Form_22Oct2025.csv')
+
+
+neuro_QoL['INFODT_parsed'] = pd.to_datetime(neuro_QoL['INFODT'], format='%m/%Y', errors='coerce')
+
+latest_rows = (
+    neuro_QoL.sort_values(['PATNO', 'INFODT_parsed'])
+      .groupby('PATNO', as_index=False)
+      .tail(1)
+)
+nqmob37_latest = latest_rows[['PATNO', 'NQMOB37','NQMOB30','NQMOB26','NQMOB32','NQMOB33','NQMOB31','NQMOB28']].reset_index(drop=True)
+data7=data6.merge(nqmob37_latest, on ='PATNO', how='left')
+data7.head()
+
+# In[19]:
+
+
+geriatric_depression = pd.read_csv('Data_with actual dates/Geriatric_Depression_Scale__Short_Version__22Oct2025.csv')
+flip_cols = ['GDSSATIS', 'GDSGSPIR', 'GDSHAPPY', 'GDSALIVE', 'GDSENRGY']
+
+for c in flip_cols:
+    geriatric_depression[c] = geriatric_depression[c].where(geriatric_depression[c].isna(), 1 - geriatric_depression[c].astype(float))
+
+sum_cols = [
+    'GDSSATIS','GDSDROPD','GDSEMPTY','GDSBORED','GDSGSPIR','GDSAFRAD',
+    'GDSHAPPY','GDSHLPLS','GDSHOME','GDSMEMRY','GDSALIVE','GDSWRTLS',
+    'GDSENRGY','GDSHOPLS','GDSBETER'
+]
+
+geriatric_depression['Total Depression Score'] = geriatric_depression[sum_cols].sum(axis=1, skipna=True).astype(float)
+geriatric_depressionScore = (
+    geriatric_depression.groupby('PATNO', as_index=False)['Total Depression Score']
+    .max()
+)
+# geriatric_depression = geriatric_depression[geriatric_depression['EVENT_ID']=='BL']
+scale_score = ['PATNO', 'Total Depression Score']
+data8=data7.merge(geriatric_depressionScore[scale_score], on ='PATNO', how='left')
+data8.head(5)
+
+# In[20]:
+
+
+data8.head()
+
+# In[21]:
+
+
+MDS_UPDRS=pd.read_csv('Data_with actual dates/MDS-UPDRS_Part_IV__Motor_Complications_22Oct2025.csv')
+
+
+MDS_UPDRS['INFODT_parsed'] = pd.to_datetime(MDS_UPDRS['INFODT'], format='%m/%Y', errors='coerce')
+
+latest_rows_updrs = (
+    MDS_UPDRS.groupby('PATNO', as_index=False)['NP4TOT']
+    .max()
+)
+MDS_UPDRS_latest = latest_rows_updrs[['PATNO', 'NP4TOT']].reset_index(drop=True)
+data9=data8.merge(MDS_UPDRS_latest, on ='PATNO', how='left')
+data9.head()
+
+# In[22]:
+
+
+vital_data = pd.read_csv('Data_with actual dates/Vital_Signs_08Oct2025.csv')
+
+vital_data['DATE'] = pd.to_datetime(vital_data['INFODT'], format='%m/%Y', errors='coerce')
+
+vital_data = vital_data.sort_values(['PATNO', 'DATE'], ascending=[True, False])
+
+valid = vital_data[vital_data['HTCM'].notna() & vital_data['WGTKG'].notna()].copy()
+
+valid['height_m'] = valid['HTCM'] / 100.0
+valid['BMI'] = valid['WGTKG'] / (valid['height_m'] ** 2)
+
+latest_valid = (
+    valid.groupby('PATNO', as_index=False)
+         .first()[['PATNO', 'DATE', 'WGTKG', 'HTCM', 'BMI']]
+)
+
+all_patients = vital_data[['PATNO']].drop_duplicates()
+result = all_patients.merge(latest_valid, on='PATNO', how='left')
+result_latest = result[['PATNO', 'BMI']].reset_index(drop=True)
+
+data10=data9.merge(result_latest, on ='PATNO', how='left')
+data10.head()
+
+# In[23]:
+
+
+data10 = data10.rename(columns={
+    'PATNO': 'PATNO',
+    'PDDXDT': "Date of Parkinson's disease diagnosis",
+    'DXTREMOR': 'Resting Tremor present at diagnosis?',
+    'DXRIGID': 'Rigidity present at diagnosis?',
+    'DXBRADY': 'Bradykinesia present at diagnosis?',
+    'DXOTHSX': 'Postural instability present at dx?',
+    'DOMSIDE': 'Side predominantly affected at onset',
+    'DOPTHERST':'Dopaminergic therapy started for participant',
+    'MCATOT':'MoCA Total Score',
+    'FRZGT12M': 'Freezing of gait in past 12 months',
+    'FLNFR12M': 'Falls not rel to freezing past 12 months',
+    'INJFRHIP': 'Fracture of hip or lower limb',
+    'INJFRUE':  'Fracture of upper extremity',
+    'INJFRSKL': 'Skull fracture',
+    'INJFROTH': 'Other fracture',
+    'HINJNOLC': 'Head injury without loss of consciousness',
+    'HINJLOC2': 'Head injury with loss of consciousness',
+    'INJSTCH':  'Laceration requiring sutures (stitches)',
+    'INJOTH':   'Other Injury',
+    'FLLDRVIS': 'Fall resulted in outpatient visit to a healthcare provider',
+    'FLLERVIS': 'Fall resulted in ER visit',
+    'FLLHOSP':  'Fall resulted in hospitalization',
+    'FLLSURG':  'Fall resulted in surgery',
+    'FLLINST':  'Fall resulted in institutionalization',
+    'SCAU14':'lightheaded after standing',
+    'SCAU16': 'fainted',
+    'NQMOB37': 'Able to get on and off toilet',
+    'NQMOB30': 'Able to step up and down curbs',
+    'NQMOB26': 'Able to get in and out of a car',
+    'NQMOB32': 'Able to get out of bed into chair',
+    'NQMOB33':'Able to run errands and shop',
+    'NQMOB31':'Able to get off floor without help',
+    'NQMOB28':'Able to go for a walk of at least 15 min',
+    'NP4TOT': 'MDS-UPDRS PartIV score',
+    
+    
+})
+
+# In[24]:
+
+
+data10['Date of Parkinson\'s disease diagnosis'] = pd.to_datetime(data10['Date of Parkinson\'s disease diagnosis'], format='%m/%Y', errors='coerce')
+
+# Compute number of years from diagnosis date to today
+today = pd.Timestamp.today()
+data10['No_of_years'] = (today.year - data10['Date of Parkinson\'s disease diagnosis'].dt.year)
+data10['No_of_years'] = data10['No_of_years']
+data10.head()
+
+# In[25]:
+
+
+cols = [
+    'Freezing of gait in past 12 months','Falls not rel to freezing past 12 months','Fracture of hip or lower limb',
+    'Fracture of upper extremity','Skull fracture','Other fracture','Head injury without loss of consciousness','Head injury with loss of consciousness','Laceration requiring sutures (stitches)',
+    'Other Injury','Fall resulted in outpatient visit to a healthcare provider','Fall resulted in ER visit','Fall resulted in hospitalization','Fall resulted in surgery','Fall resulted in institutionalization'
+]
+
+# data9[cols].isna().all(axis=1).sum()
+
+data10.isna().sum()
+
+# In[26]:
+
+
+cols = [
+    'FamilyHistory',
+    'Postural instability present at dx?',
+    'Dopaminergic therapy started for participant',
+    'Freezing of gait in past 12 months',
+    'Falls not rel to freezing past 12 months',
+    'Fracture of hip or lower limb',
+    'Fracture of upper extremity',
+    'Skull fracture',
+    'Other fracture',
+    'Head injury without loss of consciousness',
+    'Head injury with loss of consciousness',
+    'Laceration requiring sutures (stitches)',
+    'Other Injury',
+    'Fall resulted in outpatient visit to a healthcare provider',
+    'Fall resulted in ER visit',
+    'Fall resulted in hospitalization',
+    'Fall resulted in surgery',
+    'Fall resulted in institutionalization',
+    'Able to get on and off toilet', 'Able to step up and down curbs',
+       'Able to get in and out of a car', 'Able to get out of bed into chair',
+       'Able to run errands and shop', 'Able to get off floor without help',
+       'Able to go for a walk of at least 15 min',
+    'lightheaded after standing', 'fainted',
+    'MDS-UPDRS PartIV score',
+    'BMI',
+    'MoCA Total Score',
+]
+
+data10[cols] = data10[cols].fillna(0)
+data10.isna().sum()
+
+# In[27]:
+
+
+missing_patnos = set(data8['PATNO']) - set(MDS_UPDRS_latest['PATNO'])
+print(f"Missing patient count: {len(missing_patnos)}")
+print("Missing PATNOs:", missing_patnos)
+
+
+# In[28]:
+
+
+missing_patnos = set(data3['PATNO']) - set(mcascore['PATNO'])
+print(f"Missing patient count: {len(missing_patnos)}")
+print("Missing PATNOs:", missing_patnos)
+
+# In[29]:
+
+
+data10['Falls not rel to freezing past 12 months'].value_counts()
+
+# In[30]:
+
+
+data10.to_csv('Final_data_injuries.csv',index=False)
+
+# In[31]:
+
+
+injury_cols = [
+    'Fracture of hip or lower limb',
+    'Fracture of upper extremity',
+    'Skull fracture',
+    'Other fracture',
+    'Head injury without loss of consciousness',
+    'Head injury with loss of consciousness',
+    'Laceration requiring sutures (stitches)',
+    'Other Injury',
+    'Fall resulted in outpatient visit to a healthcare provider',
+    'Fall resulted in ER visit',
+    'Fall resulted in hospitalization',
+    'Fall resulted in surgery',
+    'Fall resulted in institutionalization',
+    'INFODT_parsed',
+]
+data11 = data10.copy()
+data11['Fall related consequences'] = (data11[injury_cols].eq(1).any(axis=1)).astype(int)
+data11 = data11.drop(columns=injury_cols)
+data11.head()
+
+# In[32]:
+
+
+data12=data11.drop(columns=['Fall related consequences'])
+
+# In[33]:
+
+
+#Final data
+data12.to_csv('Final_data1.csv',index=False)
+
+# ## Cleaning some of the columns and adding more features
+# 
+
+# In[34]:
+
+
+data = pd.read_csv('Final_data1.csv')
+data = data.rename(columns={'Freezing of gait in past 12 months': 'Freezing of gait in past 36 months', 'Falls not rel to freezing past 12 months':'Falls not rel to freezing past 36 months'})
+col = 'Falls not rel to freezing past 36 months'
+
+# Combining fall class 3,4 to 2
+data.loc[data[col] > 2, col] = 2
+
+# Removing outliers in BMI
+data['BMI'] = data['BMI'].apply(lambda x: 25.05736 if x > 123 else x)
+data_1 = data[data['BMI'] <= 50]
+
+#No BMI values
+data_1=data_1[data_1['BMI']>0]
+
+# ### MDS-UPDRS Part I score
+# 
+# Loads max `NP1RTOT` per `PATNO`, renames to **`MDS-UPDRS Part I Score`**, merges into cleaned `data1`.
+# 
+
+# In[35]:
+
+
+updrs1 = pd.read_csv('Data_with actual dates/Motor___MDS-UPDRS/MDS-UPDRS_Part_I_26Jan2026.csv')
+latest_rows_updrs1 = (
+    updrs1.groupby('PATNO', as_index=False)['NP1RTOT']
+    .max()
+)
+updrs1_latest = (
+    latest_rows_updrs1[['PATNO', 'NP1RTOT']]
+    .reset_index(drop=True)
+    .rename(columns={'NP1RTOT': 'MDS-UPDRS Part I Score'})
+)
+data_1 = data_1.merge(updrs1_latest, on='PATNO', how='left')
+data_1.head()
+
+
+# In[36]:
+
+
+#Adding 
+updrs1_ques = pd.read_csv('Data_with actual dates/Motor___MDS-UPDRS/MDS-UPDRS_Part_I_Patient_Questionnaire_26Jan2026.csv')
+updrs1_ques['INFODT_parsed'] = pd.to_datetime(updrs1_ques['INFODT'], format='%m/%Y', errors='coerce')
+
+updrs1_ques_sorted = updrs1_ques.sort_values(['PATNO', 'INFODT_parsed'])
+
+def latest_non_nan(series):
+    valid = series.dropna()
+    return valid.iloc[-1] if len(valid) > 0 else np.nan
+
+updrs1_ques_latest = (
+    updrs1_ques_sorted.groupby('PATNO', as_index=False)
+    .agg(
+        Daytime_Sleepiness=('NP1SLPD', latest_non_nan),
+        Urinary_Problems=('NP1URIN', latest_non_nan)
+    )
+)
+data_2 = data_1.merge(updrs1_ques_latest, on='PATNO', how='left')
+data_2.head()
+
+
+# In[37]:
+
+
+gait = pd.read_csv('Data_with actual dates/MDS-UPDRS_Part_III_26Jan2026.csv')
+gait['INFODT_parsed'] = pd.to_datetime(gait['INFODT'], format='%m/%Y', errors='coerce')
+
+gait_sorted = gait.sort_values(['PATNO', 'INFODT_parsed'])
+
+def latest_non_nan(series):
+    valid = series.dropna()
+    return valid.iloc[-1] if len(valid) > 0 else np.nan
+
+gait_latest = (
+    gait_sorted.groupby('PATNO', as_index=False)
+    .agg(
+        Gait=('NP3GAIT', latest_non_nan),
+        Postural_Stability=('NP3PSTBL', latest_non_nan),
+        Hoehn_And_Yahr_Stage=('NHY', latest_non_nan)
+    )
+)
+data_3 = data_2.merge(gait_latest, on='PATNO', how='left')
+data_3.head()
+
+# In[38]:
+
+
+postht = pd.read_csv('Data_with actual dates/Other_Clinical_Features_25Feb2026.csv')
+postht['INFODT_parsed'] = pd.to_datetime(postht['INFODT'], format='%m/%Y', errors='coerce')
+
+postht_sorted = postht.sort_values(['PATNO', 'INFODT_parsed'])
+
+postht_latest = (
+    postht_sorted.groupby('PATNO', as_index=False)
+    .agg(
+        Postural_hypotension=('FEATPOSHYP', latest_non_nan)
+    )
+)
+data_4 = data_3.merge(postht_latest, on='PATNO', how='left')
+data_4.head()
+
+# In[39]:
+
+
+# Convert "MM/YYYY" to a proper date (set day=1)
+data_4['BIRTHDT'] = pd.to_datetime(data_4['BIRTHDT'], format='%m/%Y')
+
+today = pd.to_datetime('today')
+
+# Compute age manually
+data_4['Age'] = (today.year - data_4['BIRTHDT'].dt.year) - \
+              ((today.month < data_4['BIRTHDT'].dt.month).astype(int))
+
+# #Gaussian weight to able to features\
+# Value	Meaning	Gaussian Weight (σ=1.2)\
+# 0	Fully able	0.18\
+# 1	Mostly able	0.53\
+# 2	Moderate difficulty	0.91\
+# 3	Moderate difficulty	0.91\
+# 4	Mostly unable	0.53\
+# 5	Fully unable	0.18\
+
+# In[40]:
+
+
+import numpy as np
+
+def gaussian_weight(x, mu=2.5, sigma=1.2):
+    return np.exp(-0.5 * ((x - mu) / sigma) ** 2)
+
+able_cols = [
+    'Able to get on and off toilet',
+    'Able to step up and down curbs',
+    'Able to get in and out of a car',
+    'Able to get out of bed into chair',
+    'Able to run errands and shop',
+    'Able to get off floor without help',
+    'Able to go for a walk of at least 15 min'
+]
+
+# Apply gaussian weight to each value and sum across features
+data_4['able_weighted_score'] = (
+    data_4[able_cols]
+    .apply(lambda col: col.apply(lambda x: gaussian_weight(x) if pd.notna(x) else np.nan))
+    .sum(axis=1)
+)
+
+
+# In[51]:
+
+
+# Statistical testing for categorical variables to see if all features are significant to the output variable
+import pandas as pd
+from scipy.stats import chi2_contingency
+
+# Define your categorical variables
+cat_cols = [
+    'FamilyHistory',
+    'Resting Tremor present at diagnosis?',
+       'Rigidity present at diagnosis?', 'Bradykinesia present at diagnosis?',
+       'Postural instability present at dx?',
+       'Side predominantly affected at onset',
+       'Dopaminergic therapy started for participant',
+       'Freezing of gait in past 36 months',
+       'Falls not rel to freezing past 36 months',
+       'lightheaded after standing', 'fainted',
+       'Able to get on and off toilet', 'Able to step up and down curbs',
+       'Able to get in and out of a car', 'Able to get out of bed into chair',
+       'Able to run errands and shop', 'Able to get off floor without help',
+       'Able to go for a walk of at least 15 min','Daytime_Sleepiness', 'Urinary_Problems',
+       'Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage',
+       'Postural_hypotension'
+]
+
+target = 'Falls not rel to freezing past 36 months'
+
+results = []
+
+for col in cat_cols:
+    # Build contingency table (drop NaNs so test doesn’t fail)
+    table = pd.crosstab(data_4[col], data_4[target])
+    
+    if table.shape[0] > 1 and table.shape[1] > 1:
+        chi2, p, dof, expected = chi2_contingency(table)
+        results.append({'Variable': col, 'Chi2': chi2, 'p-value': p})
+    else:
+        results.append({'Variable': col, 'Chi2': None, 'p-value': None})
+
+chi_df = pd.DataFrame(results).sort_values('p-value', ascending=True)
+chi_df
+
+
+# In[50]:
+
+
+data_4.columns
+
+# ## Modelling
+
+# In[ ]:
+
+
+cols = ['No_of_years','Age',
+       'Postural instability present at dx?','Rigidity present at diagnosis?',
+       'Dopaminergic therapy started for participant', 'MoCA Total Score',
+       'Freezing of gait in past 36 months',
+       'lightheaded after standing', 'fainted',
+        'Total Depression Score', 'able_weighted_score',
+       'MDS-UPDRS PartIV score', 'MDS-UPDRS Part I Score','BMI','Daytime_Sleepiness', 'Urinary_Problems',
+       'Gait', 'Postural_Stability', 'Hoehn_And_Yahr_Stage', 'Postural_hypotension',
+]
+
+X = data_4[cols]
+Y = data_4['Falls not rel to freezing past 36 months']
+from sklearn.model_selection import train_test_split
+X_train, X_test, y_train, y_test = train_test_split(X, Y, test_size = 0.3, random_state = 42, stratify=Y)
+
+# In[42]:
+
+
+import numpy as np
+from sklearn.pipeline import Pipeline
+
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.metrics import classification_report, confusion_matrix, ConfusionMatrixDisplay
+
+from sklearn.metrics import make_scorer, confusion_matrix
+import pandas as pd
+pd.set_option('display.max_columns', None)
+pd.set_option('display.max_rows', None)
+import seaborn as sns
+import matplotlib.pyplot as plt
+import numpy as np
+from datetime import datetime
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.metrics import classification_report, confusion_matrix, ConfusionMatrixDisplay
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.metrics import classification_report, confusion_matrix, ConfusionMatrixDisplay
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import LinearSVC
+
+
+from sklearn.metrics import make_scorer, confusion_matrix
+
+rf_stage1 = RandomForestClassifier(class_weight={0: 1, 1: 2}, random_state=42)
+
+param_grid = {
+    'n_estimators': [100, 200, 300],
+    'max_depth': [4, 6, 8, 10],
+    'min_samples_split': [2, 5, 10],
+    'min_samples_leaf': [1, 2, 4],
+    'max_features': ['sqrt', 'log2', None, 0.3, 0.5]
+}
+
+cv1 = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+# gs_stage1 = GridSearchCV(
+#     estimator=rf_stage1,
+#     param_grid=param_grid,
+#     cv=cv1,
+#     scoring="f1",          # binary f1 for stage-1
+#     n_jobs=-1,
+#     verbose=1
+# )
+from sklearn.metrics import make_scorer, confusion_matrix
+
+def cost_score(y_true, y_pred, fn_cost=5, fp_cost=1):
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0,1]).ravel()
+    cost = fn_cost*fn + fp_cost*fp
+    return -cost  # GridSearchCV maximizes
+
+stage1_cost_scorer = make_scorer(cost_score, greater_is_better=True, fn_cost=6, fp_cost=1)
+
+gs_stage1 = GridSearchCV(
+    rf_stage1,
+    param_grid=param_grid,
+    cv=cv1,
+    scoring=stage1_cost_scorer,
+    n_jobs=-1,
+    verbose=1
+)
+y_train_s1 = (y_train != 0).astype(int)  # 0 -> 0, 1/2 -> 1
+y_test_s1  = (y_test  != 0).astype(int)
+
+# Fit stage-1
+gs_stage1.fit(X_train, y_train_s1)
+best_stage1 = gs_stage1.best_estimator_
+print("Stage-1 Best Params:", gs_stage1.best_params_)
+gs_stage1.fit(X_train, y_train_s1)
+best_stage1 = gs_stage1.best_estimator_
+print("Stage-1 best params (LinearSVC):", gs_stage1.best_params_)
+
+svm_pipe1 = Pipeline([
+    ("scaler", StandardScaler(with_mean=False) if hasattr(X_train, "sparse") else StandardScaler()),
+    ("clf", LinearSVC(class_weight="balanced", random_state=42,dual=False))
+])
+
+param_grid_svm = {
+    "clf__C": [0.01, 0.1, 1, 10]
+}
+
+gs_stage2 = GridSearchCV(
+    svm_pipe1, param_grid_svm,
+    cv=cv1,
+    n_jobs=-1,
+    verbose=1
+)
+
+
+# ---------------------------------------------------
+# 3) Stage-2 training set: only samples with {1,2}
+# ---------------------------------------------------
+import pandas as pd
+
+# Convert y to pandas Series with same index as X
+y_train = pd.Series(y_train, index=X_train.index)
+y_test  = pd.Series(y_test,  index=X_test.index)
+
+# Now this works safely
+mask_train_12 = y_train != 0
+X_train_12 = X_train.loc[mask_train_12]
+y_train_12 = y_train.loc[mask_train_12]
+ 
+
+# Map {1,2} -> {0,1} for stage-2
+y_train_s2 = (y_train_12 == 2).astype(int)  # 1 -> 0, 2 -> 1
+
+# Fit stage-2
+gs_stage2.fit(X_train_12, y_train_s2)
+best_stage2 = gs_stage2.best_estimator_
+print("Stage-2 Best Params:", gs_stage2.best_params_)
+
+# ---------------------------------------
+# 4) Two-stage inference on the test set
+# ---------------------------------------
+# Stage-1 prediction: 0 vs (1/2)
+pred_s1 = best_stage1.predict(X_test)  # 0 or 1
+
+# Initialize final preds as 0
+y_pred_two_stage = np.zeros_like(y_test)
+
+# For samples predicted as (1/2), run stage-2
+idx_12 = np.where(pred_s1 == 1)[0]
+if len(idx_12) > 0:
+    pred_s2 = best_stage2.predict(X_test.iloc[idx_12])  # 0->class1, 1->class2
+    y_pred_two_stage[idx_12] = np.where(pred_s2 == 0, 1, 2)
+
+# -------------------------
+# 5) Evaluation (3-class)
+# -------------------------
+print("\n=== Two-Stage Classification Report (3-class) ===")
+print(classification_report(y_test, y_pred_two_stage, digits=4))
+
+cm = confusion_matrix(y_test, y_pred_two_stage, labels=[0,1,2])
+disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=[0,1,2])
+disp.plot(cmap="Blues")
+
+# -------------------------
+# 6) Optional: Stage-wise reports
+# -------------------------
+print("\n=== Stage-1 Report (0 vs {1,2}) ===")
+print(classification_report(y_test_s1, pred_s1, digits=4))
+
+# Evaluate stage-2 only where true label is in {1,2}
+# 
+import numpy as np
+from sklearn.metrics import classification_report, confusion_matrix
+
+# mask of samples routed to stage-2 (stage-1 predicted {1,2})
+mask_routed = (pred_s1 == 1)
+
+# Subset X and y for only routed samples
+X_routed = X_test.loc[mask_routed]
+y_routed_true = y_test.loc[mask_routed]   # ground truth on routed samples
+
+print("Routed samples count:", len(X_routed))
+print("Routed true label distribution:\n", y_routed_true.value_counts().sort_index())
+
+# Stage-2 predictions on routed samples
+pred_s2_routed = best_stage2.predict(X_routed)  # 0/1 (meaning class1/class2)
+
+# For stage-2 metrics, keep ONLY cases where ground truth is 1 or 2
+mask_true_12 = y_routed_true.isin([1, 2])
+y_true_12 = y_routed_true.loc[mask_true_12]
+
+# Map y_true {1,2} -> {0,1} to match stage-2 outputs
+y_true_s2 = (y_true_12 == 2).astype(int)
+
+pred_s2_eval = pred_s2_routed[mask_true_12.to_numpy()]  # align with filtered y_true_12
+
+print("\n=== Stage-2 Report (pipeline-routed subset, true in {1,2}) ===")
+print(classification_report(y_true_s2, pred_s2_eval, digits=4))
+print("Confusion matrix (rows=true [1,2]=>[0,1], cols=pred [0,1]):")
+print(confusion_matrix(y_true_s2, pred_s2_eval))
+
+
+
+
+# In[43]:
+
+
+import matplotlib.pyplot as plt
+
+rf_importances = pd.Series(best_stage1.feature_importances_, index=X_train.columns).sort_values(ascending=True)
+rf_importances.plot(kind='barh', figsize=(5,5))
+plt.title('Random Forest Feature Importance')
+plt.show()
+
+
+# In[44]:
+
+
+# Compute SHAP values
+import shap
+explainer = shap.Explainer(best_stage1, X_train)
+shap_values = explainer(X_test)
+# Select SHAP values for class 1 (any-fall)
+shap_vals_stage1 = shap_values.values[:, :, 1]
+
+# Beeswarm plot (all 19 features)
+shap.summary_plot(
+    shap_vals_stage1,
+    X_test,
+    plot_type="dot",     # beeswarm
+    max_display=19
+)

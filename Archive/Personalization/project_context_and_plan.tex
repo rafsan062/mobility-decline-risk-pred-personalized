@@ -1,0 +1,218 @@
+\documentclass[11pt,a4paper]{article}
+
+% --- Language and Fonts ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[default]{inter} % Modern, clean sans-serif font
+\usepackage{microtype} % Better kerning and spacing
+
+% --- Geometry and Layout ---
+\usepackage[margin=1in]{geometry}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+
+% --- Elements ---
+\usepackage{booktabs} % Professional tables
+\usepackage{xcolor}
+\usepackage{listings} % For code snippets
+\usepackage{tcolorbox} % For highlighted summaries
+\usepackage{hyperref}
+
+% --- Custom Colors ---
+\definecolor{primary}{HTML}{2D3E50}
+\definecolor{secondary}{HTML}{4A90E2}
+\definecolor{bglight}{HTML}{F8F9FA}
+\definecolor{codebg}{HTML}{F4F4F4}
+
+% --- Styling ---
+\hypersetup{
+    colorlinks=true,
+    linkcolor=secondary,
+    urlcolor=secondary,
+    pdftitle={Fall Risk Prediction in PD - Project Context and Plan}
+}
+
+\titleformat{\section}
+  {\color{primary}\normalfont\Large\bfseries}
+  {\thesection}{1em}{}[\titlerule]
+
+\titleformat{\subsection}
+  {\color{primary}\normalfont\large\bfseries}
+  {\thesubsection}{1em}{}
+
+\lstset{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    rulecolor=\color{gray!30},
+    padding=5pt,
+    xleftmargin=10pt,
+    xrightmargin=10pt
+}
+
+\setlist[itemize]{noitemsep, topsep=0pt}
+\setlist[enumerate]{noitemsep, topsep=0pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small Project Context \& Plan}
+\rhead{\small Parkinson's Fall Risk}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Document Content ---
+\begin{document}
+
+\begin{center}
+    {\huge \bfseries \color{primary} Fall Risk Prediction in Parkinson's Disease} \\
+    \vspace{0.5em}
+    {\Large Project Context \& Plan} \\
+    \vspace{1em}
+    \textit{Last Updated: May 2026}
+\end{center}
+
+\vspace{2em}
+
+\section{What the Current Model Does}
+The existing pipeline builds a fall risk classifier for Parkinson's Disease patients using the PPMI dataset.
+
+\subsection{Data Structure}
+Every source file (MoCA, UPDRS, GDS, Gait scores, BMI, etc.) is \textbf{collapsed into a single value per patient} before being merged together.
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lp{0.6\textwidth}}
+\toprule
+\textbf{Source} & \textbf{How it gets collapsed} \\
+\midrule
+MoCA (cognitive score) & Forward-fill then take last row per patient \\
+Depression (GDS) & Take maximum score across all visits \\
+UPDRS Part IV & Take maximum score across all visits \\
+Gait / Postural Stability & Take latest non-null value per patient \\
+BMI & Take most recent valid measurement \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The final output is \texttt{Final\_data1.csv}, where \textbf{each row represents one patient} — all their visit history compressed into a single sample/observation.
+
+\begin{lstlisting}
+PATNO | Age | MoCA | Gait | BMI | Depression | Falls | ...
+3001  |  72 |  24  |   2  |  26 |     3      |   1   | ...
+3002  |  68 |  21  |   3  |  28 |     7      |   0   | ...
+\end{lstlisting}
+
+\subsection{Model Architecture}
+The current pipeline uses a \textbf{two-stage model}:
+\begin{itemize}
+    \item \textbf{Stage 1 --- Random Forest:} Predicts binary fall / no-fall. Tuned with a 6:1 false-negative penalty (missing a faller is much worse than a false alarm).
+    \item \textbf{Stage 2 --- Linear SVC:} Only runs on patients predicted as fallers by Stage 1. Distinguishes between \textit{occasional fallers} (class 1) and \textit{frequent fallers} (class 2).
+\end{itemize}
+
+\subsection{Feature Set}
+\begin{quote}
+\small Years since diagnosis, Age, Postural instability at dx, Rigidity at dx, Dopaminergic therapy status, MoCA score, Freezing of gait, Lightheadedness, Fainting, 7$\times$ Neuro-QoL mobility items (Gaussian-weighted into a composite score), Depression score, UPDRS Part IV, UPDRS Part I, BMI, Daytime sleepiness, Urinary problems, Gait score, Postural stability, Hoehn \& Yahr stage, Postural hypotension.
+\end{quote}
+
+\section{The Personalization Framework}
+The personalization framework adds \textbf{patient-specific embeddings} on top of a standard logistic model.
+\begin{equation}
+\text{prediction} = \text{sigmoid}( W \cdot x + U \cdot e_p + b )
+\end{equation}
+Where:
+\begin{itemize}
+    \item $W, U, b$ --- global weights learned from all patients (shared)
+    \item $x$ --- the feature vector for a specific visit
+    \item $e_p$ --- a learned embedding vector \textbf{unique to each patient}, updated as new visits arrive
+\end{itemize}
+
+\subsection{Operational Flow}
+\begin{enumerate}
+    \item \textbf{Training:} All visits from all patients are pooled. The model learns global weights $W, U, b$ AND one embedding $e_p$ per patient simultaneously.
+    \item \textbf{Testing on a new patient:}
+    \begin{itemize}
+        \item Initialize the new patient's embedding $e_E = [0, 0]$
+        \item Use \textbf{visit 1} data $\to$ update $e_E$ via gradient descent (warm-up)
+        \item Use updated $e_E$ + \textbf{visit 2} data $\to$ make prediction, evaluate, update $e_E$
+        \item Use updated $e_E$ + \textbf{visit 3} data $\to$ make prediction, evaluate
+    \end{itemize}
+    \item \textbf{Comparison:} Compare personalized model ($W + U \cdot e_p$) against non-personalized baseline ($W$ only, or current RF model) on visits $\ge 2$.
+\end{enumerate}
+
+\begin{tcolorbox}[colback=bglight, colframe=primary!30, title=Key Insight]
+The embedding accumulates each patient's history. It gets smarter with every visit.
+\end{tcolorbox}
+
+\section{Structural Mismatch}
+The fundamental mismatch is structural, not a bug that can be patched. The current data shape does not support the personalization requirements.
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lll}
+\toprule
+\textbf{Aspect} & \textbf{Current Pipeline} & \textbf{Personalization} \\
+\midrule
+Rows per patient & 1 (all visits collapsed) & Multiple (one row per visit) \\
+Visit sequence & Lost & Required \\
+Training signal & Static snapshot & Sequential updates \\
+Test-time logic & Predict on one row & Warm up on v1, predict v2... \\
+Patient identity & Not tracked after merge & Tracked across every row \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Running personalization on \texttt{Final\_data1.csv} would collapse because there is no ``Visit 2'' to predict on. The entire value of the approach (adapting to change) would be lost.
+
+\section{Prerequisite: Longitudinal Pipeline}
+Before implementing personalization, the data pipeline must produce a \textbf{longitudinal dataset} --- multiple rows per patient, one per visit.
+
+\begin{lstlisting}
+PATNO | EVENT_ID | INFODT   | Age | MoCA | Gait | BMI | Falls | ...
+3001  |    BL    | 02/2011  |  62 |  27  |   1  |  25 |   0   | ...
+3001  |    V04   | 03/2012  |  63 |  26  |   2  |  25 |   0   | ...
+3001  |    V06   | 02/2013  |  64 |  24  |   2  |  26 |   1   | ...
+\end{lstlisting}
+
+\subsection{Rebuilding Plan}
+\begin{enumerate}
+    \item \textbf{Patient cohort selection:} PD cohort, enrolled/complete/deceased.
+    \item \textbf{Visit spine:} Master table of (PATNO, EVENT\_ID, INFODT) combinations.
+    \item \textbf{Static features:} Demographics, diagnosis history, family history.
+    \item \textbf{Visit-level features:} MoCA, GDS, UPDRS III/IV, Gait, BMI, SCOPA.
+    \item \textbf{Target variable:} Join FLNFR12M at the correct visit.
+    \item \textbf{Temporal train/test split:} Split by time to prevent data leakage.
+    \item \textbf{Validation:} Confirm $\sim$8,000 rows across $\sim$1,500 unique patients.
+\end{enumerate}
+
+\subsection{Critical Fixes during Rebuild}
+\begin{itemize}
+    \item \textbf{Imputation:} Replace zero-imputation with median/forward-fill strategies.
+    \item \textbf{Target window:} Align 3-year logic with the 12-month window of \texttt{FLNFR12M}.
+    \item \textbf{Outliers:} Use calculated medians for BMI instead of hardcoded constants.
+    \item \textbf{Data Leakage:} Implement temporal splitting instead of random shuffling.
+\end{itemize}
+
+\section{Summary}
+
+\begin{tcolorbox}[colback=white, colframe=secondary]
+\centering
+\small
+Current (Static RF/SVM) $\to$ \textbf{1 row per patient} \\
+$\downarrow$ \\
+\textbf{Incompatible with Personalization} \\
+$\downarrow$ \\
+\textbf{New Longitudinal Pipeline} $\to$ \textbf{1 row per visit} \\
+$\downarrow$ \\
+Personalization Framework ($W, U, b + e_p$) \\
+$\downarrow$ \\
+\textbf{Dynamic adaptation and smarter predictions over time}
+\end{tcolorbox}
+
+\vspace{1em}
+The longitudinal pipeline rebuild is the direct prerequisite for implementing the proposed personalization framework.
+
+\end{document}

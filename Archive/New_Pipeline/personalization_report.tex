@@ -1,0 +1,226 @@
+\documentclass[11pt,a4paper]{article}
+
+% --- Language and Fonts ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[default]{inter} % Modern, clean sans-serif font
+\usepackage{microtype} % Better kerning and spacing
+
+% --- Line Spacing ---
+\usepackage{setspace}
+\onehalfspacing % Options: \singlespacing, \onehalfspacing, \doublespacing
+
+% --- Geometry and Layout ---
+\usepackage[margin=1in]{geometry}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{amsmath}
+
+% --- Elements ---
+\usepackage{booktabs} % Professional tables
+\usepackage{xcolor}
+\usepackage{listings} % For code snippets
+\usepackage{tcolorbox} % For highlighted summaries
+\usepackage{hyperref}
+
+% --- Custom Colors ---
+\definecolor{primary}{HTML}{2D3E50}
+\definecolor{secondary}{HTML}{4A90E2}
+\definecolor{bglight}{HTML}{F8F9FA}
+\definecolor{codebg}{HTML}{F4F4F4}
+
+% --- Styling ---
+\hypersetup{
+    colorlinks=true,
+    linkcolor=secondary,
+    urlcolor=secondary,
+    pdftitle={Fall Risk Prediction in PD - Project Context and Plan}
+}
+
+\titleformat{\section}
+  {\color{primary}\normalfont\Large\bfseries}
+  {\thesection}{1em}{}[\titlerule]
+
+\titleformat{\subsection}
+  {\color{primary}\normalfont\large\bfseries}
+  {\thesubsection}{1em}{}
+
+\lstset{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    rulecolor=\color{gray!30},
+    padding=5pt,
+    xleftmargin=10pt,
+    xrightmargin=10pt
+}
+
+\setlist[itemize]{noitemsep, topsep=0pt}
+\setlist[enumerate]{noitemsep, topsep=0pt}
+
+
+% --- Document Content ---
+\begin{document}
+
+\begin{center}
+    {\huge \bfseries \color{primary} Fall Risk Prediction in Parkinson's Disease} \\
+    \vspace{0.5em}
+    {\Large Project Context \& Pipeline Overview} \\
+    \vspace{1em}
+    \textit{Last Updated: May 2026}
+\end{center}
+
+\vspace{2em}
+
+\section{The Current Static Model}
+
+The original pipeline (Devi's model implemented in \texttt{Model\_Development.ipynb}) uses a cross-sectional approach, where all longitudinal data is flattened prior to modeling.
+
+\subsection{Data Structure}
+Every source file (MoCA, UPDRS, GDS, Gait scores, BMI, etc.) is \textbf{collapsed into a single value per patient} before being merged.
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lp{0.6\textwidth}}
+\toprule
+\textbf{Source} & \textbf{How it gets collapsed} \\
+\midrule
+MoCA (cognitive score) & Forward-fill then take last row per patient \\
+Depression (GDS) & Take maximum score across all visits \\
+UPDRS Part IV & Take maximum score across all visits \\
+Gait / Postural Stability & Take latest non-null value per patient \\
+BMI & Take most recent valid measurement \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The final output is a dataset where \textbf{each row represents one patient}, their entire clinical history compressed into a single snapshot observation.
+
+\subsection{Model Architecture}
+This static pipeline employs a \textbf{two-stage model}:
+\begin{itemize}
+    \item \textbf{Stage 1 --- Random Forest:} Predicts binary fall / no-fall. Tuned with a 6:1 false-negative penalty (missing a faller is heavily penalized).
+    \item \textbf{Stage 2 --- Linear SVC:} Runs exclusively on patients predicted as fallers by Stage 1 to distinguish between \textit{occasional fallers} (class 1) and \textit{frequent fallers} (class 2).
+\end{itemize}
+
+\subsection{Feature Set}
+\begin{quote}
+\small Years since diagnosis, Age, Postural instability at dx, Rigidity at dx, Dopaminergic therapy status, MoCA score, Freezing of gait, Lightheadedness, Fainting, 7$\times$ Neuro-QoL mobility items (Gaussian-weighted into a composite score), Depression score, UPDRS Part IV, UPDRS Part I, BMI, Daytime sleepiness, Urinary problems, Gait score, Postural stability, Hoehn \& Yahr stage, Postural hypotension.
+\end{quote}
+
+\section{The New Longitudinal Baseline Pipeline}
+
+To prepare for future personalized, longitudinal models, I implemented a new non-personalized baseline model (\texttt{04\_Baseline\_Model.ipynb}). I performed a rigorous hyperparameter optimization comparing both \texttt{RandomForestClassifier} and \texttt{ExtraTreesClassifier} architectures. Across all evaluations, the \texttt{ExtraTreesClassifier} consistently yielded the highest predictive performance and was selected as the final model. It is trained on the exact same feature set, but strictly preserves the temporal sequence of clinical visits (multiple rows per patient) rather than collapsing them.
+
+\subsection{Data Splitting Strategy}
+Initially, I considered a time-series splitting approach based on patient visit history (e.g., placing earlier visits into the training set and later visits into the test set). However, upon further research into data leakage within clinical modeling, I determined that splitting based on visit history across the train and test sets will not work for my modeling goals. Because the baseline model treats each row independently, allowing a single patient's data to span both sets enables the model to memorize static patient characteristics, artificially inflating performance. 
+
+To establish a rigorous evaluation benchmark that avoids leakage while providing a fair comparison for future personalized models, I employed a strict patient-level splitting methodology:
+
+\begin{enumerate}
+    \item \textbf{Maximizing Population Diversity (Single-Row Patients):} \\
+    100\% of the 290 patients who provided only a single valid visit row were explicitly forced into the Training Set. It is critical to distinguish that these are not necessarily patients who only visited the clinic once. Because the target variable (future falls) requires looking ahead to a subsequent visit to generate a label, the final clinical visit for every patient is inherently dropped. Therefore, a patient who had exactly two actual clinical visits will yield only one "valid" labeled row for modeling. Since these single-row patients do not possess a continuous labeled history (they have no "Row 2" to predict on), they cannot be used to evaluate longitudinal progression in the Test Set. However, retaining them in the Training Set provides massive value by maximizing the model's exposure to cross-sectional population diversity.
+    
+    \item \textbf{Stratified Multi-Row Split:} \\
+    The remaining 609 multi-row patients were split 80/20 into Training and Test sets, keeping all rows for a given patient explicitly assigned to one set. I stratified this split based on the \textbf{maximum fall severity} ever experienced by the patient. "Falls" represent a severe minority class; purely random assignment risks creating a Test Set completely devoid of recurrent fallers. Stratification ensures the Test Set mathematically mirrors the true clinical distribution of healthy patients, single fallers, and recurrent fallers.
+    
+    \item \textbf{The ``Row 2+'' Benchmark:} \\
+    The optimized model is evaluated on the unseen Test Set, but strictly restricted to predicting on Row 2 and beyond for those patients. Future personalized models (such as Recurrent Neural Networks) require the initial visit (Row 1) to establish an initial hidden baseline state; they cannot output meaningful predictions until receiving subsequent data. By artificially handicapping my non-personalized baseline to only predict on Row 2+, I create a flawless, apples-to-apples evaluation environment. Both models will ultimately be tested on the exact same sequence of future clinical events.
+\end{enumerate}
+
+\subsection{Optimization and Baseline Results}
+
+The baseline model was optimized using \texttt{RandomizedSearchCV} over 150 hyperparameter combinations (testing depth, minimum samples, and class weights to combat severe class imbalance). To prevent internal leakage during optimization, validation was conducted using a 5-fold \texttt{StratifiedGroupKFold} (grouping by patient ID) strictly within the Training Set. 
+
+The final evaluation on the 218 pure ``future'' rows from the Test Set yielded the following robust baseline metrics:
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Class} & \textbf{Precision} & \textbf{Recall} & \textbf{F1-Score} & \textbf{Support} \\
+\midrule
+No Fall (0) & 0.83 & 0.68 & 0.75 & 146 \\
+Single Fall (1) & 0.40 & 0.44 & 0.42 & 57 \\
+Recurrent Falls (2+) & 0.32 & 0.73 & 0.45 & 15 \\
+\midrule
+\multicolumn{5}{l}{\textbf{Aggregated Metrics}} \\
+\midrule
+Macro F1 & \multicolumn{4}{c}{0.538} \\
+ROC AUC (OVR) & \multicolumn{4}{c}{0.733} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Impact of Engineered ``Delta'' Features}
+
+\subsection{The Extended Feature Set}
+To capture the velocity of clinical decline, I expanded the baseline feature set to a total of \textbf{49 features} (\texttt{05\_Extended\_Feature\_Baseline.ipynb}). While the strict baseline only utilized static cross-sectional snapshots (e.g., a patient's current UPDRS score), the extended set integrates:
+\begin{itemize}
+    \item \textbf{Longitudinal ``Deltas'':} Newly engineered features (e.g., \texttt{UPDRS\_III\_Delta}, \texttt{MoCA\_Delta}, \texttt{GDS\_Baseline\_Delta}) that explicitly quantify the mathematical rate of change in a patient's clinical scores between visits. This provides the model with the \textit{velocity} of disease progression rather than just a single point in time.
+    \item \textbf{Continuous Time Integration:} The \texttt{Months\_to\_next\_visit} ($\Delta t$) feature is explicitly included to ensure the model understands the irregular temporal gaps over which these clinical changes are occurring.
+    \item \textbf{Full Clinical Profile:} The remaining available clinical signals (such as the raw individual ``Able to...'' questionnaire responses and the full \texttt{UPDRS\_III\_Total} score, which were omitted from the strict baseline) were also integrated, bringing the raw pre-encoded input column count to exactly 49 features.
+\end{itemize}
+
+\subsection{Extended Baseline Results}
+
+The final evaluation of the 49-feature model on the 218 pure ``future'' rows from the Test Set yielded the following metrics:
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Class} & \textbf{Precision} & \textbf{Recall} & \textbf{F1-Score} & \textbf{Support} \\
+\midrule
+No Fall (0) & 0.83 & 0.67 & 0.74 & 146 \\
+Single Fall (1) & 0.38 & 0.49 & 0.43 & 57 \\
+Recurrent Falls (2+) & 0.37 & 0.67 & 0.48 & 15 \\
+\midrule
+\multicolumn{5}{l}{\textbf{Aggregated Metrics}} \\
+\midrule
+Macro F1 & \multicolumn{4}{c}{0.550} \\
+ROC AUC (OVR) & \multicolumn{4}{c}{0.768} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Performance Comparison}
+
+The expanded model was optimized and evaluated under the exact same strict ``Row 2+'' benchmark to prevent leakage.
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Feature Set} & \textbf{Accuracy} & \textbf{Macro F1} & \textbf{ROC AUC} & \textbf{Recurrent F1} & \textbf{Recurrent Precision} \\
+\midrule
+Strict Baseline (20 features) & 0.62 & 0.538 & 0.733 & 0.45 & 0.32 \\
+Engineered Set (49 features) & 0.62 & \textbf{0.550} & \textbf{0.768} & \textbf{0.48} & \textbf{0.37} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Takeaway:} While the overall accuracy remained entirely unchanged (0.62) between the two models, integrating the velocity of decline (Deltas) significantly improved the model's reliability in identifying the highest-risk patients. The precision for the critical ``Recurrent Falls'' class increased from 0.32 to 0.37, pushing the Recurrent F1 score to 0.48 and validating the hypothesis that temporal changes are vital predictive signals for longitudinal risk.
+
+\section{The Personalization Framework}
+
+\subsection{Mathematical Formulation}
+The prediction for a patient $p$ at visit $t$ is defined as:
+\begin{equation}
+\hat{y}_{p,t} = \sigma( W \cdot x_{p,t} + U \cdot e_p + b )
+\end{equation}
+Where:
+\begin{itemize}
+    \item $W$: Global weights representing population-level "Fixed Effects" (e.g., how MoCA scores generally correlate with fall risk).
+    \item $e_p \in \mathbb{R}^d$: A learnable \textbf{patient-specific embedding} representing "Random Effects" (latent individual factors like home environment or genetic resilience).
+    \item $U$: A projection matrix mapping the embedding into the prediction space.
+\end{itemize}
+
+During training, $W$ and $e_p$ are explicitly trained \textbf{jointly} on the longitudinal data. This forces the model to divide explanatory responsibility cleanly, allowing $e_p$ to capture the distinct individual health trajectory while $W$ extracts overarching clinical rules.
+
+\end{document}
